@@ -30,6 +30,72 @@ TEMPLATE_COLUMNS: List[str] = [
 
 TEMPLATE_DATE_FORMAT = "YYYY-MM-DD"
 
+CONFLICT_WARNING_MESSAGE = (
+    "2 or more records with the same Applied Torque are currently enabled. "
+    "This creates a conflict in calculation — please enable only one record per Applied Torque before proceeding."
+)
+
+
+# =============================================================================
+# CONFLICT DETECTION HELPER
+# =============================================================================
+def get_active_applied_torque_conflicts(db: Session) -> Dict[str, Any]:
+    """
+    Detect active rows across all torque_nm groups that share the same
+    applied_torque value (2+ active rows with identical applied_torque).
+    """
+    active_rows = (
+        db.query(HTWStandardUncertaintyReference)
+        .filter(HTWStandardUncertaintyReference.is_active.is_(True))
+        .order_by(
+            HTWStandardUncertaintyReference.applied_torque.asc(),
+            HTWStandardUncertaintyReference.torque_nm.asc(),
+            HTWStandardUncertaintyReference.id.asc(),
+        )
+        .all()
+    )
+
+    by_applied_torque: Dict[Decimal, List[HTWStandardUncertaintyReference]] = {}
+    for row in active_rows:
+        key = Decimal(str(row.applied_torque)).quantize(Decimal("0.0001"))
+        by_applied_torque.setdefault(key, []).append(row)
+
+    conflicts: List[Dict[str, Any]] = []
+    for applied_key, rows in sorted(by_applied_torque.items(), key=lambda item: item[0]):
+        if len(rows) < 2:
+            continue
+
+        torque_groups = sorted({int(r.torque_nm) for r in rows})
+        conflicts.append(
+            {
+                "applied_torque": applied_key,
+                "applied_torque_display": f"{applied_key:.4f}",
+                "active_count": len(rows),
+                "torque_groups": torque_groups,
+                "records": [
+                    {
+                        "id": r.id,
+                        "torque_nm": int(r.torque_nm),
+                        "applied_torque": Decimal(str(r.applied_torque)).quantize(
+                            Decimal("0.0001")
+                        ),
+                        "indicated_torque": Decimal(str(r.indicated_torque)).quantize(
+                            Decimal("0.0001")
+                        ),
+                        "valid_from": r.valid_from,
+                        "valid_upto": r.valid_upto,
+                    }
+                    for r in rows
+                ],
+            }
+        )
+
+    return {
+        "has_conflicts": len(conflicts) > 0,
+        "message": CONFLICT_WARNING_MESSAGE if conflicts else None,
+        "conflicts": conflicts,
+    }
+
 
 # =============================================================================
 # CRUD SERVICE LAYER
@@ -40,6 +106,20 @@ def create_reference(
 ) -> HTWStandardUncertaintyReference:
     payload = data.model_dump()
     now = datetime.now(timezone.utc)
+
+    # Rows that share a torque value form one activation group. A new row
+    # inherits the existing group's state instead of creating a mixed group.
+    existing_group = (
+        db.query(HTWStandardUncertaintyReference)
+        .filter(
+            HTWStandardUncertaintyReference.torque_nm == payload["torque_nm"]
+        )
+        .all()
+    )
+    if existing_group:
+        # A new row inherits an all-active group's state without changing the
+        # existing per-record statuses in a mixed group.
+        payload["is_active"] = all(row.is_active for row in existing_group)
 
     if payload.get("created_at") is None:
         payload["created_at"] = now
@@ -93,6 +173,63 @@ def update_reference(
     for key, value in update_data.items():
         setattr(record, key, value)
 
+    now = datetime.now(timezone.utc)
+    record.updated_at = now
+
+    db.commit()
+    db.refresh(record)
+    return record
+
+
+def _set_torque_group_status(
+    db: Session,
+    torque_nm: int,
+    is_active: bool,
+    updated_at: datetime,
+) -> int:
+    return (
+        db.query(HTWStandardUncertaintyReference)
+        .filter(HTWStandardUncertaintyReference.torque_nm == torque_nm)
+        .update(
+            {
+                HTWStandardUncertaintyReference.is_active: is_active,
+                HTWStandardUncertaintyReference.updated_at: updated_at,
+            },
+            synchronize_session=False,
+        )
+    )
+
+
+def set_torque_group_active(
+    db: Session,
+    torque_nm: int,
+    is_active: bool,
+) -> List[HTWStandardUncertaintyReference] | None:
+    now = datetime.now(timezone.utc)
+    updated_count = _set_torque_group_status(
+        db=db,
+        torque_nm=torque_nm,
+        is_active=is_active,
+        updated_at=now,
+    )
+    if not updated_count:
+        db.rollback()
+        return None
+
+    db.commit()
+    return get_references(db=db, torque_nm=torque_nm)
+
+
+def set_reference_active(
+    db: Session,
+    reference_id: int,
+    is_active: bool,
+) -> HTWStandardUncertaintyReference | None:
+    record = get_reference_by_id(db, reference_id)
+    if not record:
+        return None
+
+    record.is_active = is_active
     record.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(record)
@@ -407,6 +544,19 @@ async def import_references_from_upload(
     objects: List[HTWStandardUncertaintyReference] = []
     seen_keys: set[Tuple[Any, ...]] = set()
     existing_keys = _fetch_existing_exact_keys(db)
+    existing_group_status: Dict[int, bool] = {}
+    for torque_value, active_value in db.query(
+        HTWStandardUncertaintyReference.torque_nm,
+        HTWStandardUncertaintyReference.is_active,
+    ).all():
+        # Imported rows join a torque group as active only when all existing
+        # rows in that group are active.
+        if torque_value in existing_group_status:
+            existing_group_status[torque_value] = (
+                existing_group_status[torque_value] and bool(active_value)
+            )
+        else:
+            existing_group_status[torque_value] = bool(active_value)
     now = datetime.now(timezone.utc)
 
     for row_num, row in rows:
@@ -472,7 +622,7 @@ async def import_references_from_upload(
                 indicated_torque=indicated_torque,
                 error_value=error_value,
                 uncertainty_percent=uncertainty_percent,
-                is_active=True,
+                is_active=existing_group_status.setdefault(torque_nm, True),
                 created_at=now,
                 updated_at=now,
             )
@@ -487,9 +637,11 @@ async def import_references_from_upload(
     try:
         db.add_all(objects)
         db.commit()
+        conflict_summary = get_active_applied_torque_conflicts(db)
         return {
             "message": "Import successful",
             "inserted_rows": len(objects),
+            "conflict_summary": conflict_summary,
         }
     except Exception as exc:
         db.rollback()

@@ -45,6 +45,12 @@ interface Certificate {
   item_status?: string | null;
   certificate_issue_name?: string | null;
   certificate_issue_adress?: string | null;
+  // Dispatch batch that owns this certificate. Read-only: it is derived from the
+  // equipment's batch, the same mapping the WCC / Final Inspection Report use.
+  dispatch_id?: number | null;
+  batch_no?: number | null;
+  dispatched_to_customer_id?: number | null;
+  dispatched_to_label?: string | null;
   authorised_signatory: string | null;
   status: string;
   created_at?: string | null;
@@ -67,7 +73,24 @@ interface SrfGroupEquipment {
   job_id: number;
   job_status: string;
   calibration_date: string | null;
+  // Destination branch, once the equipment sits in a dispatch batch
+  dispatch_id?: number | null;
+  batch_no?: number | null;
+  dispatched_to_customer_id?: number | null;
+  dispatched_to_label?: string | null;
   certificate: Certificate | null;
+}
+
+interface DispatchInfo {
+  inward_id: number;
+  inward_eqp_id: number | null;
+  dispatch_id: number | null;
+  batch_no: number | null;
+  destination_customer_id: number | null;
+  destination_customer_name: string | null;
+  destination_location: string | null;
+  dispatched_to_label: string | null;
+  locked: boolean;
 }
 
 interface SrfGroup {
@@ -214,6 +237,10 @@ export const CertificatesPage: React.FC = () => {
     certificate_issue_adress: "",
   });
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  // Read-only view of the dispatch batch a certificate is mapped to
+  const [dispatchInfo, setDispatchInfo] = useState<DispatchInfo | null>(null);
+  const [dispatchInfoLoading, setDispatchInfoLoading] = useState(false);
 
   // Generate modal state
   const [jobs, setJobs] = useState<HtwJob[]>([]);
@@ -471,6 +498,34 @@ export const CertificatesPage: React.FC = () => {
     if (activeSrfId) setSearchParams({ srfId: activeSrfId.toString(), tab: tab });
   };
 
+  /**
+   * Which customer/branch will receive the certificate. Read-only on purpose: the
+   * mapping comes from the equipment's dispatch batch, so a certificate can never be
+   * sent to a different branch than the WCC and Final Inspection Report of the same
+   * tools. The engineer edits the printed name/address only.
+   */
+  const loadDispatchInfo = async (inwardId: number, inwardEqpId?: number | null): Promise<DispatchInfo | null> => {
+    if (!inwardId) return null;
+    setDispatchInfoLoading(true);
+    try {
+      const params: any = { inward_id: inwardId };
+      if (inwardEqpId) params.inward_eqp_id = inwardEqpId;
+      const res = await api.get<DispatchInfo>("/certificates/dispatch-info", { params });
+      setDispatchInfo(res.data);
+      return res.data;
+    } catch (err) {
+      console.error("Failed to load dispatch batch:", err);
+      setDispatchInfo(null);
+      return null;
+    } finally {
+      setDispatchInfoLoading(false);
+    }
+  };
+
+  const dispatchLabelFor = (item: SrfGroupEquipment): string | null =>
+    item.dispatched_to_label
+    || (item.batch_no ? `Batch #${item.batch_no}` : null);
+
   const fetchJobsForGenerate = async () => {
     setJobsLoading(true);
     try {
@@ -529,6 +584,8 @@ export const CertificatesPage: React.FC = () => {
 
   const handleOpenEdit = async (cert: Certificate) => {
     setSelectedCertificate(cert);
+    setDispatchInfo(null);
+    if (cert.inward_id) void loadDispatchInfo(cert.inward_id, cert.inward_eqp_id);
     let currentUlr = cert.ulr_no || "";
 
     if (!currentUlr) {
@@ -876,6 +933,7 @@ export const CertificatesPage: React.FC = () => {
                     )}
                     <th className="px-6 py-4 font-semibold">NEPL ID / Description</th>
                     <th className="px-6 py-4 font-semibold">Certificate No</th>
+                    <th className="px-6 py-4 font-semibold">Dispatch To</th>
                     {activeTab === "generate_qr" && <th className="px-6 py-4 font-semibold">Cal Due / Status</th>}
                     <th className="px-6 py-4 font-semibold">Status</th>
                     <th className="px-6 py-4 font-semibold text-right">Actions</th>
@@ -927,6 +985,18 @@ export const CertificatesPage: React.FC = () => {
                           </td>
                           <td className="px-6 py-4 align-top font-mono text-gray-700">
                             {cert ? cert.certificate_no : <span className="text-gray-400 italic">Not Generated</span>}
+                          </td>
+                          <td className="px-6 py-4 align-top">
+                            {dispatchLabelFor(item) ? (
+                              <div>
+                                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-semibold bg-violet-50 text-violet-700 border border-violet-200">
+                                  Batch #{item.batch_no}
+                                </span>
+                                <p className="text-xs text-gray-600 mt-1">{item.dispatched_to_label}</p>
+                              </div>
+                            ) : (
+                              <span className="text-xs text-gray-400 italic">Sending customer</span>
+                            )}
                           </td>
                           {activeTab === "generate_qr" && (
                             <td className="px-6 py-4 align-top">

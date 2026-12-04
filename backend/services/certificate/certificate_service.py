@@ -1,5 +1,5 @@
 from datetime import date, datetime, timedelta
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Set, Tuple
 import secrets
 import logging  # Added for debugging
 import math
@@ -23,6 +23,9 @@ from backend.models.lab_scope import LabScope
 from backend.models.equipment_flow_config import EquipmentFlowConfig
 from backend.models.certificate.certificate_config import CertificateDetails
 from backend.models.htw.htw_repeatability import HTWRepeatability
+from backend.models.customers import Customer
+from backend.models.dispatch_batch import DispatchBatch, DispatchBatchItem
+from backend.services.certificate import certificate_dispatch as dispatch_helper
 
 # Set up logger
 logger = logging.getLogger(__name__)
@@ -622,11 +625,10 @@ def build_template_data(
         inward,
     )
 
-    if certificate is not None:
-        if (certificate.certificate_issue_name or "").strip():
-            eqp_map["customer_name"] = certificate.certificate_issue_name
-        if (certificate.certificate_issue_adress or "").strip():
-            eqp_map["customer_address"] = certificate.certificate_issue_adress
+    # Certificate-level override of the printed customer block. When the equipment
+    # belongs to a dispatch batch these were seeded from the DESTINATION branch, so
+    # the certificate is addressed to the branch that receives the tools.
+    dispatch_helper.apply_template_overrides(eqp_map, certificate)
     # ------------------------------------------------------------------
     # CERTIFICATE DATES / NUMBER
     # ------------------------------------------------------------------
@@ -1324,10 +1326,18 @@ def generate_certificate(db: Session, job_id: int, created_by: Optional[int] = N
     inward = job.inward_rel
     srf = getattr(inward, "srf", None)
     customer = getattr(inward, "customer", None)
-    seed_name = ((getattr(srf, "certificate_issue_name", None) or "").strip()
-                 or (getattr(customer, "customer_details", None) or "").strip() or None)
-    seed_addr = ((getattr(srf, "certificate_issue_adress", None) or "").strip()
-                 or (getattr(customer, "bill_to_address", None) or "").strip() or None)
+
+    # Which dispatch batch - and therefore which customer - owns this certificate.
+    # Derived from the equipment's active batch, the same mapping the WCC and the
+    # Final Inspection Report use. It is NOT a user choice: letting the engineer pick
+    # a different batch could send a certificate to another branch than the WCC/FIR
+    # of the very same tools.
+    resolved_dispatch_id = dispatch_helper.resolve_dispatch_id(db, job.inward_eqp_id)
+
+    # Mapped -> print the DESTINATION branch. Unmapped -> SRF, then the origin customer.
+    seed_name, seed_addr = dispatch_helper.build_issue_seed(
+        db, resolved_dispatch_id, origin_srf=srf, origin_customer=customer
+    )
     
     # ---------------------------------------------------------
     # ULR GENERATION LOGIC (START)
@@ -1400,6 +1410,9 @@ def generate_certificate(db: Session, job_id: int, created_by: Optional[int] = N
                 existing.certificate_issue_name = seed_name
             if not (existing.certificate_issue_adress or "").strip():
                 existing.certificate_issue_adress = seed_addr
+            # Snapshot the derived mapping on drafts created before it existed.
+            if not existing.dispatch_id and resolved_dispatch_id:
+                existing.dispatch_id = resolved_dispatch_id
             
             if getattr(existing, "permissible_deviation_iso_6789", None) is None or getattr(existing, "iso_6789_results", None) is None:
                 existing.permissible_deviation_iso_6789 = permissible_arr
@@ -1426,6 +1439,7 @@ def generate_certificate(db: Session, job_id: int, created_by: Optional[int] = N
         authorised_signatory=None,
         certificate_issue_name=seed_name,
         certificate_issue_adress=seed_addr,
+        dispatch_id=resolved_dispatch_id,
         status="DRAFT",
         created_by=created_by,
         permissible_deviation_iso_6789=permissible_arr,
@@ -1727,11 +1741,17 @@ def list_certificates_with_context(
  
  
 def list_certificates_for_customer(db: Session, customer_id: int) -> List[HTWCertificate]:
-    """List ISSUED certificates for a customer (via inward.customer_id)."""
+    """List ISSUED certificates a customer may see.
+
+    Dispatch-aware: a branch gets the certificates of the batches dispatched to it,
+    and the branch that sent the inward out gets every certificate of that inward.
+    Certificates with no batch keep going to the origin customer, so pre-release data
+    is unaffected.
+    """
     return (
         db.query(HTWCertificate)
         .join(Inward, HTWCertificate.inward_id == Inward.inward_id)
-        .filter(Inward.customer_id == customer_id)
+        .filter(dispatch_helper.certificate_visibility_condition(db, customer_id))
         .filter(HTWCertificate.status == "ISSUED")
         .order_by(HTWCertificate.created_at.desc())
         .all()
@@ -1739,18 +1759,67 @@ def list_certificates_for_customer(db: Session, customer_id: int) -> List[HTWCer
  
  
 def get_certificate_for_customer(db: Session, certificate_id: int, customer_id: int) -> Optional[HTWCertificate]:
-    """Get a certificate by ID only if it belongs to the customer and is ISSUED."""
+    """Get a certificate by ID only if this customer may see it and it is ISSUED."""
     cert = (
         db.query(HTWCertificate)
         .join(Inward, HTWCertificate.inward_id == Inward.inward_id)
         .filter(HTWCertificate.certificate_id == certificate_id)
-        .filter(Inward.customer_id == customer_id)
+        .filter(dispatch_helper.certificate_visibility_condition(db, customer_id))
         .filter(HTWCertificate.status == "ISSUED")
         .first()
     )
     return cert
  
  
+def _build_dispatch_meta_map(db: Session, eqp_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+    """inward_eqp_id -> the active dispatch batch that owns it.
+
+    One query for every equipment on the page, so the certificate list can show the
+    destination branch without an N+1.
+    """
+    if not eqp_ids:
+        return {}
+    rows = (
+        db.query(
+            DispatchBatchItem.inward_eqp_id,
+            DispatchBatch.dispatch_id,
+            DispatchBatch.batch_no,
+            DispatchBatch.dispatched_to_customer_id,
+        )
+        .join(DispatchBatch, DispatchBatch.dispatch_id == DispatchBatchItem.dispatch_id)
+        .filter(
+            DispatchBatchItem.inward_eqp_id.in_(eqp_ids),
+            DispatchBatchItem.is_active.is_(True),
+            DispatchBatch.status != "CANCELLED",
+        )
+        .all()
+    )
+    if not rows:
+        return {}
+
+    customer_ids = {r[3] for r in rows if r[3]}
+    customers = (
+        db.query(Customer).filter(Customer.customer_id.in_(customer_ids)).all()
+        if customer_ids
+        else []
+    )
+    customer_map = {c.customer_id: c for c in customers}
+
+    out: Dict[int, Dict[str, Any]] = {}
+    for eqp_id, dispatch_id, batch_no, dest_id in rows:
+        dest = customer_map.get(dest_id)
+        location = (getattr(dest, "location_name", None) or "").strip() if dest else ""
+        name = (getattr(dest, "customer_details", None) or "").strip() if dest else ""
+        out[eqp_id] = {
+            "dispatch_id": dispatch_id,
+            "batch_no": batch_no,
+            "dispatched_to_customer_id": dest_id,
+            "dispatched_to_name": name,
+            "dispatched_to_label": f"{name} - {location}" if location else name,
+        }
+    return out
+
+
 def list_srf_groups_with_eligible_equipment(
     db: Session,
     skip: int = 0,
@@ -1854,6 +1923,9 @@ def list_srf_groups_with_eligible_equipment(
     certs = db.query(HTWCertificate).filter(HTWCertificate.job_id.in_(job_ids)).all() if job_ids else []
     cert_by_job = {c.job_id: c for c in certs}
 
+    # Destination branch of every equipment that already sits in a dispatch batch.
+    dispatch_meta = _build_dispatch_meta_map(db, eqp_ids)
+
     # 6. ASSEMBLE THE JSON PAYLOAD (Re-enforce filters to prune siblings)
     result = []
     for i in inwards:
@@ -1889,8 +1961,14 @@ def list_srf_groups_with_eligible_equipment(
             
             job_cal_date = getattr(job, "date", None)
             
+            dmeta = dispatch_meta.get(eq.inward_eqp_id) or {}
+
             eligible.append({
                 "inward_eqp_id": eq.inward_eqp_id,
+                "dispatch_id": dmeta.get("dispatch_id"),
+                "batch_no": dmeta.get("batch_no"),
+                "dispatched_to_customer_id": dmeta.get("dispatched_to_customer_id"),
+                "dispatched_to_label": dmeta.get("dispatched_to_label"),
                 "nepl_id": eq.nepl_id or "",
                 "material_description": eq.material_description or "",
                 "make": eq.make or "",
@@ -1913,6 +1991,10 @@ def list_srf_groups_with_eligible_equipment(
                     "item_status": getattr(cert, "item_status", None) or "Satisfactory",
                     "certificate_issue_name": getattr(cert, "certificate_issue_name", None),
                     "certificate_issue_adress": getattr(cert, "certificate_issue_adress", None),
+                    "dispatch_id": getattr(cert, "dispatch_id", None) or dmeta.get("dispatch_id"),
+                    "batch_no": dmeta.get("batch_no"),
+                    "dispatched_to_customer_id": dmeta.get("dispatched_to_customer_id"),
+                    "dispatched_to_label": dmeta.get("dispatched_to_label"),
                     "authorised_signatory": getattr(cert, "authorised_signatory", ""),
                     "admin_rework_comment": getattr(cert, "admin_rework_comment", None) or "",
                     "qr_token": getattr(cert, "qr_token", None),
@@ -1939,49 +2021,122 @@ def list_srf_groups_with_eligible_equipment(
         "items": sorted_result
     }
 
+def _own_certificate_ids(db: Session, customer_id: int) -> Set[int]:
+    """certificate_ids that were dispatched TO this customer (drives the highlight)."""
+    rows = (
+        db.query(HTWCertificate.certificate_id)
+        .join(Inward, HTWCertificate.inward_id == Inward.inward_id)
+        .filter(dispatch_helper.certificate_is_own_condition(db, customer_id))
+        .all()
+    )
+    return {r[0] for r in rows}
+
+
+def _own_eqp_ids(db: Session, customer_id: int) -> Set[int]:
+    """inward_eqp_ids whose active dispatch batch targets this customer.
+
+    Used for the manually uploaded certificates, which have no certificate row.
+    """
+    rows = (
+        db.query(DispatchBatchItem.inward_eqp_id)
+        .join(DispatchBatch, DispatchBatch.dispatch_id == DispatchBatchItem.dispatch_id)
+        .filter(
+            DispatchBatchItem.is_active.is_(True),
+            DispatchBatch.status != "CANCELLED",
+            DispatchBatch.dispatched_to_customer_id == customer_id,
+        )
+        .all()
+    )
+    return {r[0] for r in rows}
+
+
+def _portal_dispatch_labels(db: Session, eqp_ids: List[int]) -> Dict[int, Dict[str, Any]]:
+    """inward_eqp_id -> {dispatch_id, batch_no, dispatched_to_label} for portal rows."""
+    return _build_dispatch_meta_map(db, [e for e in eqp_ids if e])
+
+
+def _portal_external_uploads(db: Session, customer_id: int):
+    """Manually uploaded certificates this customer may see (dispatch-aware)."""
+    return (
+        db.query(ExternalUpload, InwardEquipment, Inward)
+        .join(InwardEquipment, ExternalUpload.inward_eqp_id == InwardEquipment.inward_eqp_id)
+        .join(Inward, InwardEquipment.inward_id == Inward.inward_id)
+        .filter(ExternalUpload.certificate_file_url != None)
+        # eqp_id / stored_dispatch_id are REQUIRED here. This query has no
+        # `certificate` table, so the default (which reads certificate.inward_eqp_id
+        # and certificate.dispatch_id) would drag `certificate` into the subquery's
+        # own FROM and PostgreSQL would raise CardinalityViolation.
+        .filter(
+            dispatch_helper.certificate_visibility_condition(
+                db,
+                customer_id,
+                eqp_id=InwardEquipment.inward_eqp_id,
+                stored_dispatch_id=None,
+            )
+        )
+        .all()
+    )
+
+
 def get_customer_portal_certificates(db: Session, customer_id: int):
     logger.info(f"--- START get_customer_portal_certificates for customer_id: {customer_id} ---")
-    
-    # 1. Fetch System-Generated Certificates (ISSUED only)
+
+    # A branch sees the certificates of the batches dispatched to it; the branch that
+    # sent the inward out sees every certificate of that inward. Certificates with no
+    # batch fall back to the origin customer, so pre-release data is unaffected.
     system_certs = (
         db.query(HTWCertificate)
         .join(Inward, HTWCertificate.inward_id == Inward.inward_id)
-        .filter(Inward.customer_id == customer_id)
+        .filter(dispatch_helper.certificate_visibility_condition(db, customer_id))
         .filter(HTWCertificate.status == "ISSUED")
         .all()
     )
     logger.info(f"System Certs Found: {len(system_certs)}")
 
-    # 2. Fetch Manually Uploaded Certificates
-    manual_uploads = (
-        db.query(ExternalUpload, InwardEquipment, Inward)
-        .join(InwardEquipment, ExternalUpload.inward_eqp_id == InwardEquipment.inward_eqp_id)
-        .join(Inward, InwardEquipment.inward_id == Inward.inward_id)
-        .filter(Inward.customer_id == customer_id)
-        .filter(ExternalUpload.certificate_file_url != None)
-        .all()
-    )
+    manual_uploads = _portal_external_uploads(db, customer_id)
     logger.info(f"Manual Uploads Found: {len(manual_uploads)}")
+
+    own_cert_ids = _own_certificate_ids(db, customer_id)
+    own_eqp_ids = _own_eqp_ids(db, customer_id)
+    labels = _portal_dispatch_labels(
+        db,
+        [c.inward_eqp_id for c in system_certs]
+        + [u.inward_eqp_id for u, _eqp, _inward in manual_uploads],
+    )
 
     results = []
     for cert in system_certs:
+        meta = labels.get(cert.inward_eqp_id) or {}
+        # Not highlighted when it went on to another branch - still fully downloadable.
+        dispatched_to_me = cert.certificate_id in own_cert_ids or (
+            cert.inward_eqp_id in own_eqp_ids
+        )
         results.append({
             "certificate_id": cert.certificate_id,
             "job_id": cert.job_id,
+            "inward_id": cert.inward_id,
             "certificate_no": cert.certificate_no,
             "date_of_calibration": cert.date_of_calibration,
             "ulr_no": cert.ulr_no,
             "recommended_cal_due_date": cert.recommended_cal_due_date,
             "customer_dc_no": cert.inward_id,
             "is_external": False,
-            "status": cert.status
+            "status": cert.status,
+            "dispatch_id": cert.dispatch_id or meta.get("dispatch_id"),
+            "batch_no": meta.get("batch_no"),
+            "dispatched_to_label": meta.get("dispatched_to_label"),
+            "dispatched_to_me": dispatched_to_me,
         })
 
     for upload, eqp, inward in manual_uploads:
-        logger.info(f"Mapping Manual Upload: ID={upload.id}, EqpID={upload.inward_eqp_id}, URL={upload.certificate_file_url}")
+        meta = labels.get(upload.inward_eqp_id) or {}
+        dispatched_to_me = bool(meta) and upload.inward_eqp_id in own_eqp_ids
+        if not meta:
+            dispatched_to_me = inward.customer_id == customer_id
         results.append({
             "certificate_id": f"ext_{upload.id}",
-            "job_id": inward.inward_id, 
+            "job_id": inward.inward_id,
+            "inward_id": inward.inward_id,
             "certificate_no": upload.certificate_file_name or "Manual Upload",
             "date_of_calibration": eqp.created_at,
             "ulr_no": "—",
@@ -1990,40 +2145,53 @@ def get_customer_portal_certificates(db: Session, customer_id: int):
             "is_external": True,
             "certificate_file_url": upload.certificate_file_url,
             "certificate_file_name": upload.certificate_file_name,
-            "status": "ISSUED"
+            "status": "ISSUED",
+            "dispatch_id": meta.get("dispatch_id"),
+            "batch_no": meta.get("batch_no"),
+            "dispatched_to_label": meta.get("dispatched_to_label"),
+            "dispatched_to_me": dispatched_to_me,
         })
 
     logger.info(f"Total Results for Portal: {len(results)}")
     return results
 
+
 def get_portal_certificates_combined(db: Session, customer_id: int):
     logger.info(f"--- START get_portal_certificates_combined for customer_id: {customer_id} ---")
-    
+
     system_certs = (
-        db.query(HTWCertificate, Inward.customer_dc_no)
+        db.query(HTWCertificate, Inward.customer_dc_no, InwardEquipment.nepl_id)
         .join(Inward, HTWCertificate.inward_id == Inward.inward_id)
-        .filter(Inward.customer_id == customer_id)
+        .join(InwardEquipment, HTWCertificate.inward_eqp_id == InwardEquipment.inward_eqp_id)
+        .filter(dispatch_helper.certificate_visibility_condition(db, customer_id))
         .filter(HTWCertificate.status == "ISSUED")
         .all()
     )
     logger.info(f"System Certs Found: {len(system_certs)}")
 
-    manual_uploads = (
-        db.query(ExternalUpload, InwardEquipment, Inward)
-        .join(InwardEquipment, ExternalUpload.inward_eqp_id == InwardEquipment.inward_eqp_id)
-        .join(Inward, InwardEquipment.inward_id == Inward.inward_id)
-        .filter(Inward.customer_id == customer_id)
-        .filter(ExternalUpload.certificate_file_url != None)
-        .all()
-    )
+    manual_uploads = _portal_external_uploads(db, customer_id)
     logger.info(f"Manual Uploads Found: {len(manual_uploads)}")
 
+    own_cert_ids = _own_certificate_ids(db, customer_id)
+    own_eqp_ids = _own_eqp_ids(db, customer_id)
+    labels = _portal_dispatch_labels(
+        db,
+        [c.inward_eqp_id for c, _dc, _nepl in system_certs]
+        + [u.inward_eqp_id for u, _e, _i in manual_uploads],
+    )
+
     combined_results = []
-    for cert, dc_no in system_certs:
+    for cert, dc_no, nepl_id in system_certs:
+        meta = labels.get(cert.inward_eqp_id) or {}
+        dispatched_to_me = cert.certificate_id in own_cert_ids or (
+            cert.inward_eqp_id in own_eqp_ids
+        )
         combined_results.append({
             "certificate_id": cert.certificate_id,
             "job_id": cert.job_id,
             "inward_id": cert.inward_id,
+            "inward_eqp_id": cert.inward_eqp_id,
+            "nepl_id": nepl_id,
             "certificate_no": cert.certificate_no,
             "date_of_calibration": cert.date_of_calibration.isoformat() if cert.date_of_calibration else None,
             "ulr_no": cert.ulr_no,
@@ -2031,17 +2199,26 @@ def get_portal_certificates_combined(db: Session, customer_id: int):
             "recommended_cal_due_date": cert.recommended_cal_due_date.isoformat() if cert.recommended_cal_due_date else None,
             "status": cert.status,
             "customer_dc_no": dc_no or str(cert.inward_id),
-            "is_external": False
+            "is_external": False,
+            "dispatch_id": cert.dispatch_id or meta.get("dispatch_id"),
+            "batch_no": meta.get("batch_no"),
+            "dispatched_to_label": meta.get("dispatched_to_label"),
+            "dispatched_to_me": dispatched_to_me,
         })
 
     for upload, eqp, inward in manual_uploads:
-        logger.info(f"Mapping Manual Upload (Combined): ID={upload.id}, URL={upload.certificate_file_url}")
+        meta = labels.get(upload.inward_eqp_id) or {}
+        dispatched_to_me = (
+            upload.inward_eqp_id in own_eqp_ids if meta else inward.customer_id == customer_id
+        )
         combined_results.append({
             "certificate_id": f"ext_{upload.id}",
             "job_id": inward.inward_id,
             "inward_id": inward.inward_id,
+            "inward_eqp_id": upload.inward_eqp_id,
+            "nepl_id": eqp.nepl_id,
             "certificate_no": upload.certificate_file_name or "Manual Certificate",
-            "date_of_calibration": upload.created_at.isoformat(),
+            "date_of_calibration": upload.created_at.isoformat() if upload.created_at else None,
             "ulr_no": "—",
             "field_of_parameter": "—",
             "recommended_cal_due_date": None,
@@ -2049,19 +2226,33 @@ def get_portal_certificates_combined(db: Session, customer_id: int):
             "customer_dc_no": inward.customer_dc_no or str(inward.inward_id),
             "is_external": True,
             "certificate_file_url": upload.certificate_file_url,
-            "certificate_file_name": upload.certificate_file_name
+            "certificate_file_name": upload.certificate_file_name,
+            "dispatch_id": meta.get("dispatch_id"),
+            "batch_no": meta.get("batch_no"),
+            "dispatched_to_label": meta.get("dispatched_to_label"),
+            "dispatched_to_me": dispatched_to_me,
         })
 
     combined_results.sort(key=lambda x: x['date_of_calibration'] or '', reverse=True)
     logger.info(f"Total Results: {len(combined_results)}")
     return combined_results
 
-def list_certificates_with_external(
+
+def _certificates_with_external_rows(
     db: Session,
+    skip: int = 0,
+    limit: Optional[int] = None,
+    search: Optional[str] = None,
     customer_id: Optional[int] = None,
     status: Optional[str] = None,
     exclude_external: bool = False
-):
+) -> Tuple[int, List[Dict[str, Any]]]:
+    """Build the certificate rows + the total, shared by both public wrappers.
+
+    Customer rows are segregated by dispatch batch, so a branch only receives the
+    certificates of the equipments dispatched to it (plus, for the branch that sent
+    the inward out, the rest of that inward's certificates).
+    """
     query = db.query(
         HTWCertificate,
         Inward.customer_dc_no,
@@ -2075,30 +2266,58 @@ def list_certificates_with_external(
     )
 
     if customer_id:
-        query = query.filter(Inward.customer_id == customer_id)
+        query = query.filter(dispatch_helper.certificate_visibility_condition(db, customer_id))
 
     if status:
         query = query.filter(HTWCertificate.status == status)
 
-    system_certs = query.all()
+    if search:
+        term = f"%{search}%"
+        query = query.filter(
+            or_(
+                Inward.srf_no.ilike(term),
+                Inward.customer_dc_no.ilike(term),
+                InwardEquipment.nepl_id.ilike(term),
+                HTWCertificate.certificate_no.ilike(term),
+                HTWCertificate.ulr_no.ilike(term),
+            )
+        )
+
+    total_count = query.distinct().count()
+    rows_query = query.order_by(HTWCertificate.certificate_id.desc())
+    if limit is not None:
+        rows_query = rows_query.offset(skip).limit(limit)
+    rows = rows_query.all()
+
+    labels = _portal_dispatch_labels(db, [cert.inward_eqp_id for cert, *_ in rows])
+    own_cert_ids = _own_certificate_ids(db, customer_id) if customer_id else set()
 
     results = []
-
-    for cert, dc_no, srf_no, nepl_id, mat_desc in system_certs:
+    for cert, dc_no, srf_no, nepl_id, mat_desc in rows:
+        meta = labels.get(cert.inward_eqp_id) or {}
         results.append({
             "certificate_id": cert.certificate_id,
             "job_id": cert.job_id,
             "inward_id": cert.inward_id,
+            "inward_eqp_id": cert.inward_eqp_id,
             "certificate_no": cert.certificate_no,
             "date_of_calibration": cert.date_of_calibration,
             "ulr_no": cert.ulr_no,
             "field_of_parameter": cert.field_of_parameter,
             "recommended_cal_due_date": cert.recommended_cal_due_date,
+            "item_status": cert.item_status,
+            "authorised_signatory": cert.authorised_signatory,
+            "certificate_issue_name": cert.certificate_issue_name,
+            "certificate_issue_adress": cert.certificate_issue_adress,
+            "dispatch_id": cert.dispatch_id or meta.get("dispatch_id"),
             "status": cert.status,
             "customer_dc_no": dc_no or str(cert.inward_id),
             "srf_no": str(srf_no) if srf_no else None,
             "nepl_id": nepl_id,
             "material_description": mat_desc,
+            "batch_no": meta.get("batch_no"),
+            "dispatched_to_label": meta.get("dispatched_to_label"),
+            "dispatched_to_me": cert.certificate_id in own_cert_ids if customer_id else True,
             "is_external": False
         })
 
@@ -2116,8 +2335,14 @@ def list_certificates_with_external(
         )
 
         if customer_id:
+            # Same rule as _portal_external_uploads: no `certificate` table here.
             manual_cert_query = manual_cert_query.filter(
-                Inward.customer_id == customer_id
+                dispatch_helper.certificate_visibility_condition(
+                    db,
+                    customer_id,
+                    eqp_id=InwardEquipment.inward_eqp_id,
+                    stored_dispatch_id=None,
+                )
             )
 
         manual_cert_query = manual_cert_query.filter(
@@ -2125,12 +2350,16 @@ def list_certificates_with_external(
         )
 
         manual_cert = manual_cert_query.all()
+        total_count += len(manual_cert)
+
+        own_eqp_ids = _own_eqp_ids(db, customer_id) if customer_id else set()
 
         for upload, eqp, inward in manual_cert:
             results.append({
                 "certificate_id": f"ext_{upload.id}",
                 "job_id": inward.inward_id,
                 "inward_id": inward.inward_id,
+                "inward_eqp_id": upload.inward_eqp_id,
                 "certificate_no": upload.certificate_file_name or "Manual Certificate",
                 "date_of_calibration": upload.created_at,
                 "ulr_no": "—",
@@ -2141,9 +2370,64 @@ def list_certificates_with_external(
                 "srf_no": str(inward.srf_no) if inward.srf_no else None,
                 "nepl_id": eqp.nepl_id,
                 "material_description": eqp.material_description,
+                "dispatched_to_me": (
+                    upload.inward_eqp_id in own_eqp_ids if customer_id else True
+                ),
                 "is_external": True,
                 "certificate_file_url": upload.certificate_file_url,
                 "certificate_file_name": upload.certificate_file_name,
             })
 
-    return results
+    return total_count, results
+
+
+def list_certificates_with_external(
+    db: Session,
+    customer_id: Optional[int] = None,
+    status: Optional[str] = None,
+    exclude_external: bool = False,
+    skip: int = 0,
+    limit: Optional[int] = None,
+    search: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Certificate list as a FLAT LIST - the original contract.
+
+    `customer_routes.get_customer_certificates` iterates this directly
+    (`sum(1 for x in results if not x.get("is_external"))`), so it must stay a list.
+    Do not change the return type without updating that caller.
+    """
+    _total, rows = _certificates_with_external_rows(
+        db,
+        skip=skip,
+        limit=limit,
+        search=search,
+        customer_id=customer_id,
+        status=status,
+        exclude_external=exclude_external,
+    )
+    return rows
+
+
+def list_certificates_with_external_paginated(
+    db: Session,
+    skip: int = 0,
+    limit: int = 100,
+    search: Optional[str] = None,
+    customer_id: Optional[int] = None,
+    status: Optional[str] = None,
+    exclude_external: bool = False
+) -> Dict[str, Any]:
+    """Same rows, as {total_count, items} for PaginatedCertificateResponse.
+
+    This is the one the staff certificate list (`GET /certificates/`) needs.
+    """
+    total_count, rows = _certificates_with_external_rows(
+        db,
+        skip=skip,
+        limit=limit,
+        search=search,
+        customer_id=customer_id,
+        status=status,
+        exclude_external=exclude_external,
+    )
+    return {"total_count": total_count, "items": rows}

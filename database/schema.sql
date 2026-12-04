@@ -157,6 +157,7 @@ CREATE TABLE IF NOT EXISTS public.htw_max_val_measure_err
     range_min numeric(14, 4) NOT NULL,
     range_max numeric(14, 4) NOT NULL,
     un_percent numeric(8, 4) NOT NULL,
+    batch_id integer NOT NULL,,
     is_active boolean,
     created_at timestamp with time zone NOT NULL DEFAULT now(),
     updated_at timestamp with time zone,
@@ -465,7 +466,45 @@ CREATE TABLE IF NOT EXISTS public.inward_equipments
     CONSTRAINT inward_equipments_pkey PRIMARY KEY (inward_eqp_id),
     CONSTRAINT inward_equipments_inward_id_fkey FOREIGN KEY (inward_id) REFERENCES public.inward (inward_id) MATCH SIMPLE ON UPDATE NO ACTION ON DELETE CASCADE
 );
+-- Dispatch tables
+-- Place immediately after public.inward_equipments
 
+CREATE TABLE IF NOT EXISTS public.dispatch_batches
+(
+    dispatch_id serial NOT NULL,
+    inward_id integer NOT NULL,
+    dispatched_to_customer_id integer NOT NULL,
+    batch_no integer NOT NULL,
+    dispatch_dc_no character varying(100) COLLATE pg_catalog."default",
+    status character varying(30) COLLATE pg_catalog."default" NOT NULL DEFAULT 'DRAFT',
+    remarks text COLLATE pg_catalog."default",
+    created_by integer,
+    dispatched_at timestamp with time zone,
+    created_at timestamp with time zone NOT NULL DEFAULT now(),
+    updated_at timestamp with time zone NOT NULL DEFAULT now(),
+    CONSTRAINT dispatch_batches_pkey PRIMARY KEY (dispatch_id),
+    CONSTRAINT uq_dispatch_batches_inward_batch UNIQUE (inward_id, batch_no),
+    CONSTRAINT dispatch_batches_inward_id_fkey FOREIGN KEY (inward_id)
+        REFERENCES public.inward (inward_id) ON DELETE CASCADE,
+    CONSTRAINT dispatch_batches_dispatched_to_customer_id_fkey FOREIGN KEY (dispatched_to_customer_id)
+        REFERENCES public.customers (customer_id) ON DELETE RESTRICT,
+    CONSTRAINT dispatch_batches_created_by_fkey FOREIGN KEY (created_by)
+        REFERENCES public.users (user_id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS public.dispatch_batch_items
+(
+    id serial NOT NULL,
+    dispatch_id integer NOT NULL,
+    inward_eqp_id integer NOT NULL,
+    is_active boolean NOT NULL DEFAULT true,
+    created_at timestamp with time zone NOT NULL DEFAULT now(),
+    CONSTRAINT dispatch_batch_items_pkey PRIMARY KEY (id),
+    CONSTRAINT dispatch_batch_items_dispatch_id_fkey FOREIGN KEY (dispatch_id)
+        REFERENCES public.dispatch_batches (dispatch_id) ON DELETE CASCADE,
+    CONSTRAINT dispatch_batch_items_inward_eqp_id_fkey FOREIGN KEY (inward_eqp_id)
+        REFERENCES public.inward_equipments (inward_eqp_id) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS public.notifications
 (
     id serial NOT NULL,
@@ -673,6 +712,7 @@ CREATE TABLE IF NOT EXISTS public.certificate
     job_id integer NOT NULL,
     inward_id integer,
     inward_eqp_id integer,
+    dispatch_id integer,
     certificate_no character varying(255) COLLATE pg_catalog."default" NOT NULL,
     date_of_calibration date NOT NULL,
     ulr_no character varying(255) COLLATE pg_catalog."default",
@@ -697,6 +737,7 @@ CREATE TABLE IF NOT EXISTS public.certificate
     CONSTRAINT certificate_pkey PRIMARY KEY (certificate_id),
     CONSTRAINT certificate_approved_by_fkey FOREIGN KEY (approved_by) REFERENCES public.users (user_id) MATCH SIMPLE ON UPDATE NO ACTION ON DELETE SET NULL,
     CONSTRAINT certificate_created_by_fkey FOREIGN KEY (created_by) REFERENCES public.users (user_id) MATCH SIMPLE ON UPDATE NO ACTION ON DELETE SET NULL,
+    CONSTRAINT certificate_dispatch_id_fkey FOREIGN KEY (dispatch_id) REFERENCES public.dispatch_batches (dispatch_id) MATCH SIMPLE ON UPDATE NO ACTION ON DELETE SET NULL,
     CONSTRAINT certificate_inward_eqp_id_fkey FOREIGN KEY (inward_eqp_id) REFERENCES public.inward_equipments (inward_eqp_id) MATCH SIMPLE ON UPDATE NO ACTION ON DELETE CASCADE,
     CONSTRAINT certificate_inward_id_fkey FOREIGN KEY (inward_id) REFERENCES public.inward (inward_id) MATCH SIMPLE ON UPDATE NO ACTION ON DELETE CASCADE,
     CONSTRAINT certificate_job_id_fkey FOREIGN KEY (job_id) REFERENCES public.htw_job (job_id) MATCH SIMPLE ON UPDATE NO ACTION ON DELETE CASCADE
@@ -933,44 +974,6 @@ CREATE TABLE IF NOT EXISTS public.htw_repeatability_reading
     CONSTRAINT htw_repeatability_reading_repeatability_id_fkey FOREIGN KEY (repeatability_id) REFERENCES public.htw_repeatability (id) MATCH SIMPLE ON UPDATE NO ACTION ON DELETE CASCADE
 );
 
--- New tables added during dispatch to feature
-CREATE TABLE IF NOT EXISTS public.dispatch_batches
-(
-    dispatch_id serial NOT NULL,
-    inward_id integer NOT NULL,
-    dispatched_to_customer_id integer NOT NULL,
-    batch_no integer NOT NULL,
-    dispatch_dc_no character varying(100) COLLATE pg_catalog."default",
-    status character varying(30) COLLATE pg_catalog."default" NOT NULL DEFAULT 'DRAFT',
-    remarks text COLLATE pg_catalog."default",
-    created_by integer,
-    dispatched_at timestamp with time zone,
-    created_at timestamp with time zone NOT NULL DEFAULT now(),
-    updated_at timestamp with time zone NOT NULL DEFAULT now(),
-    CONSTRAINT dispatch_batches_pkey PRIMARY KEY (dispatch_id),
-    CONSTRAINT uq_dispatch_batches_inward_batch UNIQUE (inward_id, batch_no),
-    CONSTRAINT dispatch_batches_inward_id_fkey FOREIGN KEY (inward_id)
-        REFERENCES public.inward (inward_id) ON DELETE CASCADE,
-    CONSTRAINT dispatch_batches_dispatched_to_customer_id_fkey FOREIGN KEY (dispatched_to_customer_id)
-        REFERENCES public.customers (customer_id) ON DELETE RESTRICT,
-    CONSTRAINT dispatch_batches_created_by_fkey FOREIGN KEY (created_by)
-        REFERENCES public.users (user_id) ON DELETE SET NULL
-);
-
-CREATE TABLE IF NOT EXISTS public.dispatch_batch_items
-(
-    id serial NOT NULL,
-    dispatch_id integer NOT NULL,
-    inward_eqp_id integer NOT NULL,
-    is_active boolean NOT NULL DEFAULT true,
-    created_at timestamp with time zone NOT NULL DEFAULT now(),
-    CONSTRAINT dispatch_batch_items_pkey PRIMARY KEY (id),
-    CONSTRAINT dispatch_batch_items_dispatch_id_fkey FOREIGN KEY (dispatch_id)
-        REFERENCES public.dispatch_batches (dispatch_id) ON DELETE CASCADE,
-    CONSTRAINT dispatch_batch_items_inward_eqp_id_fkey FOREIGN KEY (inward_eqp_id)
-        REFERENCES public.inward_equipments (inward_eqp_id) ON DELETE CASCADE
-);
-
 -- Moved below dispatch_batches: these FK dispatch_batches, so they must be created after it
 CREATE TABLE IF NOT EXISTS public.final_inspections
 (
@@ -1067,7 +1070,8 @@ CREATE INDEX IF NOT EXISTS ix_wcc_dispatched_to_customer_id ON public.work_compl
 CREATE INDEX IF NOT EXISTS ix_dispatch_batches_inward_id ON public.dispatch_batches (inward_id);
 CREATE INDEX IF NOT EXISTS ix_dispatch_batches_dispatched_to_customer_id ON public.dispatch_batches (dispatched_to_customer_id);
 CREATE INDEX IF NOT EXISTS ix_dispatch_batch_items_dispatch_id ON public.dispatch_batch_items (dispatch_id);
-
+CREATE INDEX IF NOT EXISTS ix_certificate_dispatch_id ON public.certificate (dispatch_id);
+CREATE INDEX IF NOT EXISTS ix_batch_id ON public.htw_max_val_measure_err (batch_id);
 -- Partial unique index from the model: one active dispatch row per equipment
 CREATE UNIQUE INDEX IF NOT EXISTS uq_dispatch_batch_items_active_eqp
     ON public.dispatch_batch_items (inward_eqp_id)

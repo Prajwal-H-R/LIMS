@@ -24,7 +24,18 @@ class CertificateApproval(BaseModel):
 
 class CertificateRework(BaseModel):
     rework_comment: str
-
+# --- Dispatch batch mapping (READ-ONLY: derived from the equipment's batch) ---
+class CertificateDispatchInfoResponse(BaseModel):
+    """Which dispatch batch - and therefore which customer - owns a certificate."""
+    inward_id: int
+    inward_eqp_id: Optional[int] = None
+    dispatch_id: Optional[int] = None
+    batch_no: Optional[int] = None
+    destination_customer_id: Optional[int] = None
+    destination_customer_name: Optional[str] = None
+    destination_location: Optional[str] = None
+    dispatched_to_label: Optional[str] = None
+    locked: bool = False
 # --- Bulk PDF download ---
 class CertificateBulkDownloadRequest(BaseModel):
     certificate_ids: List[int] = Field(..., min_length=1, max_length=50)
@@ -62,6 +73,7 @@ class CertificateResponse(BaseModel):
     job_id: Optional[int] = None
     inward_id: Optional[int] = None
     inward_eqp_id: Optional[int] = None
+    dispatch_id: Optional[int] = None
     certificate_no: Optional[str] = None
     date_of_calibration: Optional[date] = None
     ulr_no: Optional[str] = None
@@ -108,6 +120,12 @@ class CertificateWithContext(CertificateResponse):
 
 class CustomerCertificateResponse(CertificateResponse):
     dc_number: Optional[str] = None
+    batch_no: Optional[int] = None
+    dispatched_to_label: Optional[str] = None
+    # False when this certificate went to another branch. The row is still shown and
+    # still downloadable for the company that sent the inward out - it just is not
+    # highlighted as "dispatched to you".
+    dispatched_to_me: bool = True
 
 class CertificateRenderData(BaseModel):
     certificate_id: int

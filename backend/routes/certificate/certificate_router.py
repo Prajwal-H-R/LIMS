@@ -15,6 +15,7 @@ from backend.schemas.certificate.certificate_schemas import (
     CertificateResponse,
     CertificateWithContext,
     CertificateUpdate,
+    CertificateDispatchInfoResponse,
     CertificateEngineerFields,
     CertificateApproval,
     CertificateRework,
@@ -28,6 +29,7 @@ from backend.schemas.certificate.certificate_schemas import (
     PaginatedCertificateResponse
 )
 from backend.services.certificate import certificate_service as cert_service
+from backend.services.certificate import certificate_dispatch as cert_dispatch
 from backend.services.certificate import certificate_pdf_service as pdf_service
 from backend.models.certificate.certificate import HTWCertificate
 from backend.models.lab_scope import LabScope
@@ -127,6 +129,10 @@ def generate_certificate(
     """
     Step 1–2: Engineer clicks "Generate Certificate".
     Creates certificate in DRAFT status with auto-filled data.
+
+    The certificate is addressed to the customer of the equipment's dispatch batch
+    (derived server-side). If the equipment is not in a batch yet it goes to the
+    customer that sent the inward, exactly as before.
     """
     cert = cert_service.generate_certificate(db, job_id, created_by=current_user.user_id)
     return cert
@@ -364,7 +370,7 @@ def list_certificates(
         exclude_external = False
 
     # Update your service to accept skip, limit, search and return a dict {total_count, items}
-    return cert_service.list_certificates_with_external(
+    return cert_service.list_certificates_with_external_paginated(
         db, 
         skip=skip,
         limit=limit,
@@ -439,6 +445,28 @@ def download_certificate_pdf(
         media_type="application/pdf",
         headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
     )
+
+
+# ---------------------------------------------------------------------------
+# Dispatch-batch mapping (READ-ONLY)
+#
+# There is deliberately no endpoint that moves a certificate to another batch: the
+# mapping is derived from the equipment's dispatch batch, the same one the WCC and
+# the Final Inspection Report use. Letting a certificate be re-pointed would risk
+# sending it to a different branch than those documents.
+# ---------------------------------------------------------------------------
+@router.get(
+    "/dispatch-info",
+    response_model=CertificateDispatchInfoResponse,
+)
+def get_certificate_dispatch_info(
+    inward_id: int = Query(..., gt=0),
+    inward_eqp_id: Optional[int] = Query(None, gt=0),
+    db: Session = Depends(get_db),
+    current_user: UserResponse = Depends(check_staff_role),
+):
+    """Which dispatch batch - and therefore which customer - will receive the certificate."""
+    return cert_dispatch.describe_batch_for_equipment(db, inward_id, inward_eqp_id)
 
 
 @router.get("/{certificate_id}", response_model=CertificateResponse)

@@ -41,6 +41,13 @@ interface SrfGroupEquipment {
   job_status: string;
   calibration_date: string | null;
   certificate: Certificate | null;
+  // Dispatch batch that owns this equipment. The backend already sends these
+  // (see _build_dispatch_meta_map in certificate_service.py). Read-only here:
+  // this view never changes which batch an item belongs to.
+  dispatch_id?: number | null;
+  batch_no?: number | null;
+  dispatched_to_customer_id?: number | null;
+  dispatched_to_label?: string | null;
 }
 
 interface SrfGroup {
@@ -72,6 +79,194 @@ const SECTION_COLORS: Record<SectionKey, string> = {
   [SECTION_KEYS.PENDING]: 'text-blue-600 border-blue-500',
   [SECTION_KEYS.READY]: 'text-emerald-600 border-emerald-500',
   [SECTION_KEYS.ISSUED]: 'text-green-600 border-green-500',
+};
+
+
+// ---------------------------------------------------------------------------
+// Drill-down helpers (additive, pure)
+//
+// These only re-shape the payload the endpoint ALREADY returns. Every equipment
+// row carries dispatch_id / batch_no / dispatched_to_label, so grouping by batch
+// needs no new request, no new endpoint and no change to filtering, pagination
+// or the approval actions below.
+// ---------------------------------------------------------------------------
+
+/** One certificate, with the equipment row and SRF it came from. */
+interface DrillRow {
+  eq: SrfGroupEquipment;
+  cert: Certificate;
+  srf_no: string;
+}
+
+interface NeplBucket {
+  key: string;
+  base: string;
+  rows: DrillRow[];
+}
+
+/**
+ * A group on page 1. The batch grouping produces one bucket per dispatch batch,
+ * the SRF grouping one per SRF; pages 1 and 2 are the same components for both.
+ */
+interface DrillBucket {
+  key: string;
+  /** Heading, e.g. "SRF No: NEPL26015" or "Amazon - Bangalore \u2022 Batch 1". */
+  label: string;
+  /** Normalised key the page-1 search also matches (srf_no / "Batch 2" / "Not batched"). */
+  token: string;
+  hint: string;
+  srfs: string[];
+  nepls: NeplBucket[];
+  certs: Certificate[];
+}
+
+/** "26001-2" -> "26001". An id with no numeric suffix is its own family. */
+const neplBase = (nepl?: string | null): string => {
+  const v = (nepl || '').trim();
+  if (!v) return '(no NEPL id)';
+  const m = v.match(/^(.*)-\d+$/);
+  return m && m[1] ? m[1] : v;
+};
+
+/** Sort records inside a group: NEPL family first, then the -N suffix. */
+const compareDrillRows = (a: DrillRow, b: DrillRow): number => {
+  const byBase = neplBase(a.eq.nepl_id).localeCompare(neplBase(b.eq.nepl_id), undefined, { numeric: true });
+  if (byBase !== 0) return byBase;
+  return (a.eq.nepl_id || '').localeCompare(b.eq.nepl_id || '', undefined, { numeric: true });
+};
+
+/** Batch: batched first (by customer, then batch no), "not batched" last. */
+const compareBatchBuckets = (a: DrillBucket, b: DrillBucket): number => {
+  const aBatched = !a.key.startsWith('own:');
+  const bBatched = !b.key.startsWith('own:');
+  if (aBatched !== bBatched) return aBatched ? -1 : 1;
+  const byLabel = a.label.localeCompare(b.label, undefined, { numeric: true });
+  if (byLabel !== 0) return byLabel;
+  return a.key.localeCompare(b.key);
+};
+
+/** SRF: plain numeric-aware order on the SRF number. */
+const compareSrfBuckets = (a: DrillBucket, b: DrillBucket): number =>
+  a.label.localeCompare(b.label, undefined, { numeric: true });
+
+/** Collect the rows of a group of equipment rows, skipping those with no certificate. */
+const toDrillRows = (g: SrfGroup, srf: string): DrillRow[] => {
+  const out: DrillRow[] = [];
+  for (const eq of g.equipments || []) {
+    const cert = eq.certificate;
+    if (!cert) continue; // same rule the flat view uses: a row exists once a certificate does
+    out.push({ eq, cert, srf_no: srf });
+  }
+  return out;
+};
+
+/** Fold rows into buckets, then into NEPL families inside each bucket. */
+const foldIntoBuckets = (
+  rows: DrillRow[],
+  bucketOf: (row: DrillRow) => { key: string; label: string; token: string; hint: string },
+  sorter: (a: DrillBucket, b: DrillBucket) => number
+): DrillBucket[] => {
+  const buckets = new Map<string, DrillBucket>();
+  const families = new Map<string, Map<string, NeplBucket>>();
+
+  for (const row of rows) {
+    const id = bucketOf(row);
+    let bucket = buckets.get(id.key);
+    if (!bucket) {
+      bucket = { key: id.key, label: id.label, token: id.token, hint: id.hint, srfs: [], nepls: [], certs: [] };
+      buckets.set(id.key, bucket);
+      families.set(id.key, new Map());
+    }
+    if (!bucket.srfs.includes(row.srf_no)) bucket.srfs.push(row.srf_no);
+    bucket.certs.push(row.cert);
+
+    const base = neplBase(row.eq.nepl_id);
+    const perBucket = families.get(id.key) as Map<string, NeplBucket>;
+    let family = perBucket.get(base);
+    if (!family) {
+      family = { key: `${id.key}::${base}`, base, rows: [] };
+      perBucket.set(base, family);
+    }
+    family.rows.push(row);
+  }
+
+  const out: DrillBucket[] = [];
+  buckets.forEach((bucket, key) => {
+    const perBucket = families.get(key) as Map<string, NeplBucket>;
+    bucket.nepls = Array.from(perBucket.values()).sort((a, b) =>
+      a.base.localeCompare(b.base, undefined, { numeric: true })
+    );
+    out.push(bucket);
+  });
+  return out.sort(sorter);
+};
+
+/**
+ * Batch grouping. Equipment that is calibrated but not yet in a dispatch batch
+ * is grouped under the inward's own customer, so a certificate can never
+ * disappear from this screen just because nobody has batched the tool yet.
+ */
+const groupByBatch = (groups: SrfGroup[]): DrillBucket[] => {
+  const rows: DrillRow[] = [];
+  const ownCustomer = new Map<string, string>(); // srf -> inward's customer
+  for (const g of groups) {
+    const srf = g.srf_no || `Inward #${g.inward_id}`;
+    ownCustomer.set(srf, (g.customer_details || '').trim() || 'Unknown customer');
+    rows.push(...toDrillRows(g, srf));
+  }
+
+  return foldIntoBuckets(
+    rows,
+    (row) => {
+      const batched = row.eq.dispatch_id !== null && row.eq.dispatch_id !== undefined;
+      const own = ownCustomer.get(row.srf_no) || 'Unknown customer';
+      const dest = (row.eq.dispatched_to_label || '').trim() || own;
+      if (!batched) {
+        return {
+          key: `own:${own.toLowerCase()}`,
+          label: `${own} \u2022 Not in a batch yet`,
+          token: 'Not batched',
+          hint: 'Calibrated and awaiting a dispatch batch \u2014 still needs approval here',
+        };
+      }
+      const no = row.eq.batch_no ?? '?';
+      return {
+        key: `d:${row.eq.dispatch_id}`,
+        label: `${dest} \u2022 Batch ${no}`,
+        token: `Batch ${no}`,
+        hint: `Batch ${no} dispatched to ${dest}`,
+      };
+    },
+    compareBatchBuckets
+  );
+};
+
+/**
+ * SRF grouping: one bucket per SRF, exactly the set the flat view shows, just
+ * reached through a list page instead of an accordion.
+ */
+const groupBySrf = (groups: SrfGroup[]): DrillBucket[] => {
+  const rows: DrillRow[] = [];
+  const customerOf = new Map<string, string>();
+  for (const g of groups) {
+    const srf = g.srf_no || `Inward #${g.inward_id}`;
+    customerOf.set(srf, (g.customer_details || '').trim() || 'Unknown customer');
+    rows.push(...toDrillRows(g, srf));
+  }
+
+  return foldIntoBuckets(
+    rows,
+    (row) => {
+      const customer = customerOf.get(row.srf_no) || 'Unknown customer';
+      return {
+        key: `srf:${row.srf_no}`,
+        label: `SRF No: ${row.srf_no}`,
+        token: row.srf_no,
+        hint: customer,
+      };
+    },
+    compareSrfBuckets
+  );
 };
 
 // --- Skeleton ---
@@ -124,6 +319,21 @@ export const CertificateApprovalModule: React.FC = () => {
   const [displayedGroups, setDisplayedGroups] = useState<SrfGroup[]>([]);
   const [expandedSrfs, setExpandedSrfs] = useState<Set<string>>(new Set());
 
+  // Drill-down navigation (additive). Both groupings browse through the same two
+  // pages - a list, then one group's records - instead of expanding in place.
+  // 'srf' is the default, so the screen opens on the SRF list. 'legacy' is not
+  // offered in the UI; it only keeps the original accordion markup compiled and
+  // reachable if it is ever wanted back.
+  const [groupBy, setGroupBy] = useState<'srf' | 'batch' | 'legacy'>('srf');
+  const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
+  const [listSearch, setListSearch] = useState('');
+  const [listPage, setListPage] = useState(1);
+  const [listPageSize, setListPageSize] = useState(10);
+  const [recordSearch, setRecordSearch] = useState('');
+  const [recordNepl, setRecordNepl] = useState<string>('all');
+  const [recordPage, setRecordPage] = useState(1);
+  const [recordPageSize, setRecordPageSize] = useState(10);
+
   // Modals & Action State
   const [showApproveModal, setShowApproveModal] = useState(false);
   const [showReworkModal, setShowReworkModal] = useState(false);
@@ -162,6 +372,18 @@ export const CertificateApprovalModule: React.FC = () => {
   useEffect(() => {
     setCurrentPage(1);
   }, [activeTab, debouncedSearch, startDate, endDate, limit]);
+
+  // Switching tab or changing the global filters changes the whole record set,
+  // so drop back to the list page; a stale detail page would show the wrong rows.
+  useEffect(() => {
+    setSelectedGroupKey(null);
+    setListPage(1);
+    setRecordPage(1);
+    setRecordSearch('');
+    setRecordNepl('all');
+  }, [activeTab, debouncedSearch, startDate, endDate, limit]);
+  useEffect(() => { setListPage(1); }, [listSearch, listPageSize]);
+  useEffect(() => { setRecordPage(1); }, [recordSearch, recordNepl, recordPageSize]);
 
   // 2. High-Speed Server-Side Fetch Function
   const fetchData = useCallback(async () => {
@@ -520,6 +742,511 @@ export const CertificateApprovalModule: React.FC = () => {
     </div>
   );
 
+
+  // --- Drill-down (Batch and SRF share these two pages) -------------------
+  // Everything below is derived from `displayedGroups`; fetching, filtering and
+  // every approval handler are untouched.
+  const drillBuckets = useMemo(
+    () => (groupBy === 'srf' ? groupBySrf(displayedGroups) : groupByBatch(displayedGroups)),
+    [groupBy, displayedGroups]
+  );
+
+  const filteredBuckets = useMemo(() => {
+    const q = listSearch.trim().toLowerCase();
+    if (!q) return drillBuckets;
+    return drillBuckets.filter(
+      (b) =>
+        b.label.toLowerCase().includes(q) ||
+        b.token.toLowerCase().includes(q) ||
+        b.hint.toLowerCase().includes(q) ||
+        b.srfs.some((s) => s.toLowerCase().includes(q)) ||
+        b.nepls.some((n) => n.base.toLowerCase().includes(q)) ||
+        b.certs.some((c) => (c.certificate_no || '').toLowerCase().includes(q))
+    );
+  }, [drillBuckets, listSearch]);
+
+  const listPageCount = Math.max(1, Math.ceil(filteredBuckets.length / listPageSize));
+  const safeListPage = Math.min(listPage, listPageCount);
+  const pagedBuckets = filteredBuckets.slice(
+    (safeListPage - 1) * listPageSize,
+    safeListPage * listPageSize
+  );
+
+  const activeBucket = selectedGroupKey
+    ? drillBuckets.find((b) => b.key === selectedGroupKey) || null
+    : null;
+
+  const bucketRecords = useMemo(() => {
+    if (!activeBucket) return [] as DrillRow[];
+    const q = recordSearch.trim().toLowerCase();
+    return activeBucket.nepls
+      .filter((n) => recordNepl === 'all' || n.base === recordNepl)
+      .reduce<DrillRow[]>((acc, n) => acc.concat(n.rows), [])
+      .filter((r) => {
+        if (!q) return true;
+        return (
+          (r.eq.nepl_id || '').toLowerCase().includes(q) ||
+          (r.cert.certificate_no || '').toLowerCase().includes(q) ||
+          (r.cert.ulr_no || '').toLowerCase().includes(q) ||
+          (r.eq.material_description || '').toLowerCase().includes(q)
+        );
+      })
+      .sort(compareDrillRows);
+  }, [activeBucket, recordSearch, recordNepl]);
+
+  const recordPageCount = Math.max(1, Math.ceil(bucketRecords.length / recordPageSize));
+  const safeRecordPage = Math.min(recordPage, recordPageCount);
+  const pagedRecords = bucketRecords.slice(
+    (safeRecordPage - 1) * recordPageSize,
+    safeRecordPage * recordPageSize
+  );
+
+  const openGroup = (key: string) => {
+    setSelectedGroupKey(key);
+    setRecordPage(1);
+    setRecordSearch('');
+    setRecordNepl('all');
+  };
+  const backToList = () => {
+    setSelectedGroupKey(null);
+    setRecordPage(1);
+    setRecordSearch('');
+    setRecordNepl('all');
+  };
+
+  /** Select / deselect a set of certificates (group-level or page-level). */
+  const toggleScopeSelection = (certs: Certificate[], target: 'approval' | 'bulk') => {
+    const ids = certs.map((c) => c.certificate_id);
+    if (ids.length === 0) return;
+    const current = target === 'approval' ? selectedForApproval : selectedForBulkDownload;
+    const apply = target === 'approval' ? setSelectedForApproval : setSelectedForBulkDownload;
+    const allSelected = ids.every((id) => current.has(id));
+    apply((prev) => {
+      const next = new Set(prev);
+      if (allSelected) ids.forEach((id) => next.delete(id));
+      else ids.forEach((id) => next.add(id));
+      return next;
+    });
+  };
+
+  /** Shared pager for both pages. */
+  const DrillPager: React.FC<{
+    page: number; pageCount: number; total: number; pageSize: number;
+    noun: string; onPage: (p: number) => void; onPageSize: (n: number) => void;
+  }> = ({ page, pageCount, total, pageSize, noun, onPage, onPageSize }) => (
+    <div className="flex flex-col items-stretch justify-between gap-3 border-t border-gray-200 bg-gray-50 px-4 py-3 sm:flex-row sm:items-center">
+      <div className="flex items-center gap-2">
+        <span className="text-xs font-bold uppercase tracking-wider text-gray-500">Per page</span>
+        <select
+          value={pageSize}
+          onChange={(e) => onPageSize(Number(e.target.value))}
+          className="cursor-pointer rounded-lg border border-gray-300 bg-white px-2 py-1.5 text-sm font-bold text-gray-700 shadow-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
+        >
+          {[10, 25, 50, 100].map((n) => <option key={n} value={n}>{n}</option>)}
+        </select>
+        <span className="text-sm text-gray-600">
+          {total} {noun}{total !== 1 ? 's' : ''}
+        </span>
+      </div>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={page <= 1 || isFetchingData}
+          onClick={() => onPage(Math.max(1, page - 1))}
+          className="flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm font-bold text-gray-600 transition-colors hover:text-indigo-600 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          <ChevronLeft size={16} /> Prev
+        </button>
+        <span className="min-w-[92px] text-center text-sm font-bold text-gray-700">
+          Page {page} <span className="font-medium text-gray-400">of {pageCount}</span>
+        </span>
+        <button
+          type="button"
+          disabled={page >= pageCount || isFetchingData}
+          onClick={() => onPage(Math.min(pageCount, page + 1))}
+          className="flex items-center gap-1 rounded-lg border border-gray-200 bg-white px-3 py-1.5 text-sm font-bold text-gray-600 transition-colors hover:text-indigo-600 disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          Next <ChevronRight size={16} />
+        </button>
+      </div>
+    </div>
+  );
+
+  /** The action buttons for one record - the same handlers the flat view uses. */
+  const renderRowActions = (cert: Certificate, actionType: 'approve' | 'issue' | 'issued') => (
+    <div className="flex flex-wrap items-center justify-end gap-1.5">
+      <button
+        onClick={() => handleOpenPreview(cert)}
+        className="rounded-lg p-2 text-gray-500 transition-colors hover:bg-blue-50 hover:text-blue-600"
+        title="Preview"
+      >
+        <Eye className="h-4 w-4" />
+      </button>
+      <button
+        onClick={() => handleInitiateDownload(cert)}
+        className="rounded-lg p-2 text-gray-500 transition-colors hover:bg-emerald-50 hover:text-emerald-600"
+        title="Download PDF"
+      >
+        <Download className="h-4 w-4" />
+      </button>
+      {actionType === 'approve' && (
+        <>
+          <button
+            onClick={() => handleOpenRework(cert)}
+            disabled={isSubmitting}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-200 bg-amber-100 px-3 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-200 disabled:opacity-50"
+          >
+            <RotateCcw className="h-3.5 w-3.5" /> Rework
+          </button>
+          <button
+            onClick={() => handleOpenApprove(cert)}
+            disabled={isSubmitting}
+            className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
+          >
+            <CheckCircle className="h-3.5 w-3.5" /> Approve
+          </button>
+        </>
+      )}
+      {actionType === 'issue' && (
+        <button
+          onClick={() => handleIssue(cert)}
+          disabled={isSubmitting}
+          className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+        >
+          <Send className="h-3.5 w-3.5" /> Issue
+        </button>
+      )}
+      {actionType === 'issued' && (
+        <span className="px-2 text-xs font-bold uppercase tracking-wider text-green-600">Issued</span>
+      )}
+    </div>
+  );
+
+  const isSrfMode = groupBy === 'srf';
+  const listNoun = isSrfMode ? 'SRF' : 'batch';
+  const listTitle = isSrfMode ? 'SRF List' : 'Batch List';
+
+  // PAGE 1 - the list
+  const renderListPage = () => (
+    <div className="overflow-hidden rounded-xl border border-gray-200 shadow-sm">
+      <div className="flex flex-col gap-3 border-b border-gray-200 bg-gray-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h3 className="text-base font-bold text-gray-900">{listTitle}</h3>
+          <p className="text-sm text-gray-500">
+            Select {isSrfMode ? 'an SRF' : 'a batch'} to open its certificates under {SECTION_LABELS[activeTab]}.
+          </p>
+        </div>
+        <div className="relative w-full sm:w-72">
+          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+          <input
+            type="text"
+            value={listSearch}
+            onChange={(e) => setListSearch(e.target.value)}
+            placeholder={isSrfMode ? 'Search SRF, customer, NEPL...' : 'Search batch, customer, SRF, NEPL...'}
+            className="w-full rounded-lg border border-gray-300 bg-white py-2 pl-10 pr-3 text-sm shadow-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500"
+          />
+        </div>
+      </div>
+
+      {filteredBuckets.length === 0 ? (
+        <div className="py-20 text-center text-gray-500">
+          <Package className="mx-auto mb-4 h-14 w-14 text-gray-300" />
+          <h3 className="text-lg font-bold text-gray-800">No {isSrfMode ? 'SRFs' : 'Batches'} Found</h3>
+          <p className="mt-1 text-sm">Nothing matches your search under {SECTION_LABELS[activeTab]}.</p>
+        </div>
+      ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[760px] text-left text-sm">
+            <thead className="bg-gray-50 text-xs font-bold uppercase tracking-wider text-gray-500">
+              <tr>
+                {isSrfMode ? (
+                  <>
+                    <th className="px-4 py-3">SRF No</th>
+                    <th className="px-4 py-3">Customer</th>
+                    <th className="px-4 py-3 text-center">Certificates</th>
+                    <th className="px-4 py-3">NEPL IDs</th>
+                    <th className="px-4 py-3 text-right">Open</th>
+                  </>
+                ) : (
+                  <>
+                    <th className="px-4 py-3">Batch</th>
+                    <th className="px-4 py-3">Dispatched to</th>
+                    <th className="px-4 py-3 text-center">Certificates</th>
+                    <th className="px-4 py-3">NEPL IDs</th>
+                    <th className="px-4 py-3">SRFs</th>
+                    <th className="px-4 py-3 text-right">Open</th>
+                  </>
+                )}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-200 bg-white">
+              {pagedBuckets.map((b) => (
+                <tr
+                  key={b.key}
+                  onClick={() => openGroup(b.key)}
+                  className="cursor-pointer transition-colors hover:bg-blue-50"
+                >
+                  <td className="px-4 py-3">
+                    {isSrfMode ? (
+                      <div className="flex items-center gap-2">
+                        <span className="rounded-md bg-indigo-100 p-1.5 text-indigo-600"><Package className="h-4 w-4" /></span>
+                        <span className="font-bold text-gray-900">{b.token}</span>
+                      </div>
+                    ) : (
+                      <span className={`rounded-md px-2 py-1 text-xs font-bold ${b.key.startsWith('d:') ? 'bg-indigo-100 text-indigo-700' : 'bg-amber-100 text-amber-700'}`}>
+                        {b.token}
+                      </span>
+                    )}
+                  </td>
+                  <td className="px-4 py-3 font-medium text-gray-800">
+                    {isSrfMode ? b.hint : b.label.split(' \u2022 ')[0]}
+                  </td>
+                  <td className="px-4 py-3 text-center font-bold text-gray-900">{b.certs.length}</td>
+                  <td className="max-w-[220px] px-4 py-3 text-gray-600">
+                    <span className="break-words">
+                      {b.nepls.slice(0, 3).map((n) => n.base).join(', ')}
+                      {b.nepls.length > 3 && ` +${b.nepls.length - 3} more`}
+                    </span>
+                  </td>
+                  {!isSrfMode && (
+                    <td className="max-w-[180px] px-4 py-3 text-gray-600">
+                      <span className="break-words">{b.srfs.join(', ')}</span>
+                    </td>
+                  )}
+                  <td className="px-4 py-3 text-right">
+                    <span className="inline-flex items-center gap-1 font-bold text-indigo-600">
+                      View <ChevronRight className="h-4 w-4" />
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {filteredBuckets.length > 0 && (
+        <DrillPager
+          page={safeListPage}
+          pageCount={listPageCount}
+          total={filteredBuckets.length}
+          pageSize={listPageSize}
+          noun={listNoun}
+          onPage={setListPage}
+          onPageSize={setListPageSize}
+        />
+      )}
+    </div>
+  );
+
+  // PAGE 2 - the records of one group
+  const renderDetailPage = (bucket: DrillBucket) => {
+    const actionType: 'approve' | 'issue' | 'issued' =
+      activeTab === SECTION_KEYS.PENDING ? 'approve' : activeTab === SECTION_KEYS.READY ? 'issue' : 'issued';
+    const selectionTarget: 'approval' | 'bulk' =
+      activeTab === SECTION_KEYS.PENDING ? 'approval' : 'bulk';
+    const selection = selectionTarget === 'approval' ? selectedForApproval : selectedForBulkDownload;
+    const pageCerts = pagedRecords.map((r) => r.cert);
+    const allPageSelected = pageCerts.length > 0 && pageCerts.every((c) => selection.has(c.certificate_id));
+    const groupNoun = isSrfMode ? 'SRF' : 'batch';
+
+    return (
+      <div className="overflow-hidden rounded-xl border border-gray-200 shadow-sm">
+        {/* Breadcrumbs + back */}
+        <div className="flex flex-col gap-3 border-b border-gray-200 bg-gray-50 p-4 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0">
+            <nav className="flex flex-wrap items-center gap-1.5 text-sm text-gray-500" aria-label="Breadcrumb">
+              <button type="button" onClick={backToList} className="font-medium text-indigo-600 hover:underline">
+                {listTitle}
+              </button>
+              <ChevronRight className="h-4 w-4 text-gray-400" />
+              <span className="font-bold text-gray-900">{bucket.label}</span>
+            </nav>
+            <p className="mt-1 break-words text-sm text-gray-500">{bucket.hint}</p>
+          </div>
+          <button
+            type="button"
+            onClick={backToList}
+            className="inline-flex flex-shrink-0 items-center gap-2 rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-bold text-gray-700 shadow-sm transition-colors hover:bg-gray-50"
+          >
+            <ArrowLeft size={16} /> Back to {isSrfMode ? 'SRFs' : 'batches'}
+          </button>
+        </div>
+
+        {/* Summary + bulk actions for this group */}
+        <div className="flex flex-col gap-3 border-b border-gray-200 bg-white p-4 lg:flex-row lg:items-center lg:justify-between">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="rounded-lg bg-indigo-50 px-3 py-1.5 font-bold text-indigo-700">
+              {bucket.certs.length} certificate{bucket.certs.length !== 1 ? 's' : ''}
+            </span>
+            <span className="rounded-lg bg-gray-100 px-3 py-1.5 font-bold text-gray-700">
+              {bucket.nepls.length} NEPL id{bucket.nepls.length !== 1 ? 's' : ''}
+            </span>
+            {!isSrfMode && (
+              <span className="rounded-lg bg-gray-100 px-3 py-1.5 font-bold text-gray-700">
+                {bucket.srfs.length} SRF{bucket.srfs.length !== 1 ? 's' : ''}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {activeTab === SECTION_KEYS.PENDING && (
+              <button
+                type="button"
+                onClick={() => handleApproveAllForSrf(bucket.certs)}
+                disabled={isSubmitting || bucket.certs.length === 0}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-blue-700 disabled:opacity-50"
+              >
+                {isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle className="h-4 w-4" />}
+                Approve all in {groupNoun}
+              </button>
+            )}
+            {activeTab === SECTION_KEYS.READY && (
+              <button
+                type="button"
+                onClick={() => handleIssueAllForSrf(bucket.certs)}
+                disabled={isSubmitting || bucket.certs.length === 0}
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2 text-sm font-bold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-50"
+              >
+                {isSubmitting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                Issue all in {groupNoun}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Record filters */}
+        <div className="flex flex-col gap-3 border-b border-gray-200 bg-gray-50/60 p-4 sm:flex-row sm:items-center">
+          <div className="relative w-full sm:max-w-xs">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+            <input
+              type="text"
+              value={recordSearch}
+              onChange={(e) => setRecordSearch(e.target.value)}
+              placeholder="Search NEPL, certificate no, ULR..."
+              className="w-full rounded-lg border border-gray-300 bg-white py-2 pl-10 pr-3 text-sm shadow-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500"
+            />
+          </div>
+          {bucket.nepls.length > 1 && (
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold uppercase tracking-wider text-gray-500">NEPL id</span>
+              <select
+                value={recordNepl}
+                onChange={(e) => setRecordNepl(e.target.value)}
+                className="cursor-pointer rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-bold text-gray-700 shadow-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500"
+              >
+                <option value="all">All ({bucket.nepls.length})</option>
+                {bucket.nepls.map((n) => (
+                  <option key={n.base} value={n.base}>{n.base} ({n.rows.length})</option>
+                ))}
+              </select>
+            </div>
+          )}
+          {isBulkDownloadTab && pageCerts.length > 0 && (
+            <label className="flex cursor-pointer items-center gap-2 sm:ml-auto">
+              <input
+                type="checkbox"
+                checked={allPageSelected}
+                onChange={() => toggleScopeSelection(pageCerts, selectionTarget)}
+                className="h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+              />
+              <span className="text-sm font-bold text-gray-700">Select this page</span>
+            </label>
+          )}
+        </div>
+
+        {/* Record table */}
+        {bucketRecords.length === 0 ? (
+          <div className="py-20 text-center text-gray-500">
+            <FileText className="mx-auto mb-4 h-14 w-14 text-gray-300" />
+            <h3 className="text-lg font-bold text-gray-800">No Records Found</h3>
+            <p className="mt-1 text-sm">No certificate here matches your filters.</p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[860px] text-left text-sm">
+              <thead className="bg-gray-50 text-xs font-bold uppercase tracking-wider text-gray-500">
+                <tr>
+                  {selectionTarget === 'bulk' && <th className="w-10 px-4 py-3" />}
+                  <th className="px-4 py-3">NEPL ID</th>
+                  <th className="px-4 py-3">Certificate No</th>
+                  <th className="px-4 py-3">ULR No</th>
+                  <th className="px-4 py-3">Instrument</th>
+                  <th className="px-4 py-3">Cal Date</th>
+                  {!isSrfMode && <th className="px-4 py-3">SRF</th>}
+                  <th className="px-4 py-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-200 bg-white">
+                {pagedRecords.map((r) => (
+                  <tr key={r.cert.certificate_id} className="transition-colors hover:bg-blue-50">
+                    {selectionTarget === 'bulk' && (
+                      <td className="px-4 py-3">
+                        <input
+                          type="checkbox"
+                          checked={selection.has(r.cert.certificate_id)}
+                          onChange={() => toggleBulkSelection(r.cert.certificate_id)}
+                          className="h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500"
+                        />
+                      </td>
+                    )}
+                    <td className="px-4 py-3">
+                      <span className="font-mono font-bold text-gray-900">{r.eq.nepl_id}</span>
+                      <span className="ml-2 text-xs text-gray-400">{neplBase(r.eq.nepl_id)}</span>
+                    </td>
+                    <td className="px-4 py-3 font-medium text-gray-800">
+                      {r.cert.certificate_no || `CERT-${r.cert.certificate_id}`}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-indigo-700">{r.cert.ulr_no || '\u2014'}</td>
+                    <td className="max-w-[220px] px-4 py-3 text-gray-600">
+                      <span className="break-words">{r.eq.material_description || '\u2014'}</span>
+                    </td>
+                    <td className="whitespace-nowrap px-4 py-3 text-gray-600">
+                      {formatDate(r.cert.date_of_calibration)}
+                    </td>
+                    {!isSrfMode && <td className="px-4 py-3 text-gray-600">{r.srf_no}</td>}
+                    <td className="px-4 py-3">{renderRowActions(r.cert, actionType)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {bucketRecords.length > 0 && (
+          <DrillPager
+            page={safeRecordPage}
+            pageCount={recordPageCount}
+            total={bucketRecords.length}
+            pageSize={recordPageSize}
+            noun="record"
+            onPage={setRecordPage}
+            onPageSize={setRecordPageSize}
+          />
+        )}
+      </div>
+    );
+  };
+
+  /** Entry point: the list, or the detail page of one group. */
+  const renderDrillPages = () => {
+    if (drillBuckets.length === 0) {
+      return (
+        <div className="py-24 text-center text-gray-500">
+          <Package className="mx-auto mb-4 h-16 w-16 text-gray-300" />
+          <h3 className="text-xl font-bold text-gray-800">
+            No {isSrfMode ? 'SRFs' : 'Batches'} Found
+          </h3>
+          <p className="mx-auto mt-2 max-w-md text-gray-500">
+            There are no certificates under <span className="font-semibold text-gray-700">{SECTION_LABELS[activeTab]}</span>.
+          </p>
+        </div>
+      );
+    }
+    // If a refetch dropped the open group (e.g. everything got approved and the
+    // tab moved on), fall back to the list instead of showing a blank page.
+    return activeBucket ? renderDetailPage(activeBucket) : renderListPage();
+  };
+
   // Pagination Controls
   const PaginationControls = () => (
     <div className="flex justify-center w-full sm:w-auto">
@@ -574,6 +1301,27 @@ export const CertificateApprovalModule: React.FC = () => {
                 {SECTION_LABELS[tab]}
               </button>
             ))}
+          </div>
+          {/* Grouping switch (additive). Both modes browse the same two pages. */}
+          <div className="flex w-full items-center gap-2 mb-2 md:w-auto">
+            <span className="text-xs font-bold uppercase tracking-wider text-gray-500">Group by</span>
+            <div className="flex overflow-hidden rounded-lg border border-gray-300 bg-white shadow-sm">
+              {([
+                ['srf', 'SRF'],
+                ['batch', 'Batch'],
+              ] as const).map(([mode, text]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => { setGroupBy(mode); setSelectedGroupKey(null); }}
+                  className={`px-3 py-2 text-xs sm:text-sm font-bold transition-colors ${
+                    groupBy === mode ? 'bg-indigo-600 text-white' : 'text-gray-600 hover:bg-gray-50'
+                  }`}
+                >
+                  {text}
+                </button>
+              ))}
+            </div>
           </div>
           {isBulkDownloadTab && (
             <button onClick={handleBulkDownloadClick} disabled={bulkDownloading || selectedForBulkDownload.size === 0} className="w-full md:w-auto mb-2 flex items-center justify-center gap-2 px-4 py-2 text-sm font-medium rounded-lg bg-green-600 text-white hover:bg-green-700 disabled:opacity-50 disabled:pointer-events-none shadow-sm whitespace-nowrap">
@@ -666,6 +1414,7 @@ export const CertificateApprovalModule: React.FC = () => {
           {isLoading || isFetchingData ? (
             <CertificateListSkeleton />
           ) : displayedGroups.length > 0 ? (
+            groupBy === 'legacy' ? (
             <div className="space-y-4">
               {displayedGroups.map((group) => {
                 const srfKey = group.srf_no;
@@ -724,6 +1473,7 @@ export const CertificateApprovalModule: React.FC = () => {
                 );
               })}
             </div>
+            ) : renderDrillPages()
           ) : (
             <div className="text-center text-gray-500 py-24">
               <FileText className="h-16 w-16 mx-auto text-gray-300 mb-4" />

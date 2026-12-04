@@ -37,7 +37,12 @@ class HTWCertificate(Base):
         ForeignKey("inward_equipments.inward_eqp_id", ondelete="CASCADE"),
         nullable=True
     )
-
+    dispatch_id: Mapped[Optional[int]] = mapped_column(
+        Integer,
+        ForeignKey("dispatch_batches.dispatch_id", ondelete="SET NULL"),
+        nullable=True,
+        index=True
+    )
     certificate_no: Mapped[str] = mapped_column(String(255), nullable=False)
 
     date_of_calibration: Mapped[date] = mapped_column(Date, nullable=False)
