@@ -15,9 +15,90 @@ from backend.models import (
     HTWLoadingPointVariation,
     HTWUnResolution,
     HTWTDistribution,
-    HTWMaxValMeasureErr,
+    HTWNomenclatureRange,
+    HTWMasterStandard,
     HTWCMCReference
 )
+
+def _master_standard_uncertainty_for_torque(
+    nomenclature_ranges,
+    master_standards,
+    torque: Decimal,
+) -> Decimal:
+    """Resolve master-standard uncertainty via nomenclature-range nomenclature."""
+    matching_range_nomenclatures = []
+    for nomenclature_range in nomenclature_ranges:
+        minimum = getattr(nomenclature_range, "range_min", None)
+        maximum = getattr(nomenclature_range, "range_max", None)
+        if minimum is None or maximum is None:
+            continue
+        if Decimal(str(minimum)) <= torque <= Decimal(str(maximum)):
+            nomenclature = (getattr(nomenclature_range, "nomenclature", "") or "").strip()
+            if nomenclature:
+                matching_range_nomenclatures.append(nomenclature)
+
+    if not matching_range_nomenclatures:
+        raise HTTPException(
+            status_code=400,
+            detail=f"No active nomenclature range covers torque {torque} Nm.",
+        )
+
+    standards_by_nomenclature = {
+        (getattr(standard, "nomenclature", "") or "").strip().casefold(): standard
+        for standard in master_standards
+        if getattr(standard, "is_active", False)
+    }
+
+    matches = []
+    missing_standard_names = []
+    invalid_uncertainty_names = []
+    for nomenclature in matching_range_nomenclatures:
+        standard = standards_by_nomenclature.get(nomenclature.casefold())
+        if standard is None:
+            missing_standard_names.append(nomenclature)
+            continue
+
+        uncertainty = getattr(standard, "uncertainty", None)
+        unit = (getattr(standard, "uncertainty_unit", "") or "").strip().lower()
+        if uncertainty is None or unit not in ("%", "percent", "percentage", "pct"):
+            invalid_uncertainty_names.append(nomenclature)
+            continue
+
+        uncertainty_value = Decimal(str(uncertainty))
+        if uncertainty_value < 0:
+            invalid_uncertainty_names.append(nomenclature)
+            continue
+        matches.append((uncertainty_value, nomenclature))
+
+    if not matches:
+        if missing_standard_names:
+            detail = (
+                "No active master-standard record matched nomenclature range(s): "
+                + ", ".join(missing_standard_names)
+                + ". Check that the nomenclature text matches the master-standard record."
+            )
+        else:
+            detail = (
+                "The matched master standard(s) have no valid percentage uncertainty: "
+                + ", ".join(invalid_uncertainty_names)
+                + "."
+            )
+        raise HTTPException(status_code=400, detail=detail)
+
+    uncertainty_values = {value for value, _ in matches}
+    if len(uncertainty_values) != 1:
+        matched_standards = ", ".join(nomenclature for _, nomenclature in matches)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Multiple active nomenclature ranges with different master-standard "
+                f"uncertainties cover {torque} Nm: {matched_standards}. "
+                "Resolve the range configuration before calculating the uncertainty budget."
+            ),
+        )
+
+    return uncertainty_values.pop()
+
 
 class UncertaintyService:
 
@@ -120,6 +201,15 @@ class UncertaintyService:
         
         b_re_map = {rec.step_percent: Decimal(rec.variation_due_to_repeatability) for rec in un_resolution_records if rec.variation_due_to_repeatability is not None}
         as_map = {rec.step_percent: Decimal(rec.a_s) for rec in un_resolution_records if rec.a_s is not None}
+
+        # Use the active nomenclature-range assignment and its linked master
+        # standard as the source for percentage uncertainty at every torque step.
+        nomenclature_ranges = db.query(HTWNomenclatureRange).filter(
+            HTWNomenclatureRange.is_active == True
+        ).all()
+        master_standards = db.query(HTWMasterStandard).filter(
+            HTWMasterStandard.is_active == True
+        ).all()
 
         calculated_count = 0
 
@@ -237,15 +327,12 @@ class UncertaintyService:
             raw_as = as_map.get(record.step_percent, Decimal(0))
             mean_measurement_error_val = abs(raw_as)
 
-            # 16. Max Device Error
-            max_err_record = db.query(HTWMaxValMeasureErr).filter(
-                and_(
-                    HTWMaxValMeasureErr.range_min <= current_ts_x,
-                    HTWMaxValMeasureErr.range_max >= current_ts_x,
-                    HTWMaxValMeasureErr.is_active == True
-                )
-            ).first()
-            max_device_error_val = Decimal(max_err_record.un_percent) if max_err_record else Decimal("1.0")
+            # 16. Master-standard uncertainty (%) selected through the matching
+            # active nomenclature range. This value is persisted as max_device_error
+            # and is included in the final Wl calculation below.
+            max_device_error_val = _master_standard_uncertainty_for_torque(
+                nomenclature_ranges, master_standards, current_ts_x
+            )
 
             # 17. CMC
             cmc_record = db.query(HTWCMCReference).filter(

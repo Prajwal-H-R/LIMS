@@ -945,13 +945,33 @@ const AddUncertaintyPage: React.FC<AddUncertaintyPageProps> = ({ onCancel, onSuc
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const { name, value, type, checked } = e.target;
-    setFormData(prev => ({
+const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const { name, value } = e.target;
+
+  setFormData(prev => {
+    const updated = {
       ...prev,
-      [name]: type === 'checkbox' ? checked : value
-    }));
-  };
+      [name]: value
+    };
+
+    if (name === 'applied_torque' || name === 'indicated_torque') {
+      const applied = parseFloat(
+        name === 'applied_torque' ? value : updated.applied_torque
+      );
+
+      const indicated = parseFloat(
+        name === 'indicated_torque' ? value : updated.indicated_torque
+      );
+
+      updated.error_value =
+        Number.isFinite(applied) && Number.isFinite(indicated)
+          ? (applied - indicated).toFixed(4)
+          : '';
+    }
+
+    return updated;
+  });
+};
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1080,17 +1100,25 @@ const AddUncertaintyPage: React.FC<AddUncertaintyPageProps> = ({ onCancel, onSuc
               />
             </div>
             <div>
-              <label className="block text-sm font-semibold text-gray-700 mb-1">Error Value <span className="text-red-500">*</span></label>
-              <input
-                type="number"
-                name="error_value"
-                value={formData.error_value}
-                onChange={handleChange}
-                required step="0.0001"
-                placeholder="0.0000"
-                className="w-full border border-gray-300 rounded-lg px-4 py-2.5 bg-white focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none font-mono"
-              />
-            </div>
+  <label className="block text-sm font-medium text-gray-700 mb-1">
+    Error Value <span className="text-red-500">*</span>
+  </label>
+
+  <input
+    type="number"
+    name="error_value"
+    value={formData.error_value}
+    readOnly
+    required
+    step="0.0001"
+    placeholder="Automatically calculated"
+    className="w-full border border-gray-300 rounded-lg px-3 py-2 bg-gray-100 text-gray-700 cursor-not-allowed font-mono"
+  />
+
+  <p className="text-xs text-gray-500 mt-1">
+    Automatically calculated: Applied Torque - Indicated Torque
+  </p>
+</div>
           </div>
 
           <div>
@@ -1145,12 +1173,33 @@ const EditUncertaintyModal: React.FC<EditUncertaintyModalProps> = ({ item, onCan
   const [error, setError] = useState<string | null>(null);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const { name, value, type, checked } = e.target;
-    setFormData(prev => ({
+  const { name, value } = e.target;
+
+  setFormData(prev => {
+    const updated = {
       ...prev,
-      [name]: type === 'checkbox' ? checked : value
-    }));
-  };
+      [name]: value
+    };
+
+    // Automatically calculate Error Value
+    if (name === 'applied_torque' || name === 'indicated_torque') {
+      const applied = parseFloat(
+        name === 'applied_torque' ? value : updated.applied_torque
+      );
+
+      const indicated = parseFloat(
+        name === 'indicated_torque' ? value : updated.indicated_torque
+      );
+
+      updated.error_value =
+        Number.isFinite(applied) && Number.isFinite(indicated)
+          ? (applied - indicated).toFixed(4)
+          : '';
+    }
+
+    return updated;
+  });
+};
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -1231,9 +1280,25 @@ const EditUncertaintyModal: React.FC<EditUncertaintyModalProps> = ({ item, onCan
               <input type="number" name="indicated_torque" value={formData.indicated_torque} onChange={handleChange} required step="0.0001" className="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 outline-none font-mono" />
             </div>
             <div>
-              <label className="block text-sm font-medium text-gray-700 mb-1">Error Value <span className="text-red-500">*</span></label>
-              <input type="number" name="error_value" value={formData.error_value} onChange={handleChange} required step="0.0001" className="w-full border border-gray-300 rounded-lg px-3 py-2 focus:ring-2 focus:ring-blue-500 outline-none font-mono" />
-            </div>
+  <label className="block text-sm font-semibold text-gray-700 mb-1">
+    Error Value <span className="text-red-500">*</span>
+  </label>
+
+  <input
+    type="number"
+    name="error_value"
+    value={formData.error_value}
+    readOnly
+    required
+    step="0.0001"
+    placeholder="Automatically calculated"
+    className="w-full border border-gray-300 rounded-lg px-4 py-2.5 bg-gray-100 text-gray-700 cursor-not-allowed font-mono"
+  />
+
+  <p className="text-xs text-gray-500 mt-1">
+    Automatically calculated: Applied Torque - Indicated Torque
+  </p>
+</div>
           </div>
 
           <div>

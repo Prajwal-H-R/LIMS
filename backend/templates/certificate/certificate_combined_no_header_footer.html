@@ -17,6 +17,21 @@
     {%- endif -%}
 {%- endmacro -%}
 
+{%- macro fmt_by_resolution(val, places) -%}
+    {%- if val is number -%}
+        {%- set decimals = places | default(2) | int -%}
+        {%- set scale = 10 ** decimals -%}
+        {%- set rounded = ((val | abs) * scale + 0.5) | int / scale -%}
+        {%- if val < 0 -%}
+            {{ ("%." ~ decimals ~ "f") | format(-rounded) }}
+        {%- else -%}
+            {{ ("%." ~ decimals ~ "f") | format(rounded) }}
+        {%- endif -%}
+    {%- else -%}
+        {{ val }}
+    {%- endif -%}
+{%- endmacro -%}
+
 {%- macro fmt_by_target(val, target) -%}
     {%- if val is number -%}
         {%- set t_val = target | float(default=0) -%}
@@ -425,7 +440,7 @@
                         {% endif %}
                     </td>
                     
-                    <td rowspan="{{ row_count }}">{{ fmt(repeat.repeatability) }}</td>
+                    <td rowspan="{{ row_count }}">{{ fmt_by_resolution(repeat.repeatability, repeat.display_decimals) }}</td>
                     <td rowspan="{{ row_count }}">{{ fmt(repeat.repeatability_pct) }}</td>
                 </tr>
                 {% for reading in repeat.readings[1:] %}
@@ -473,11 +488,11 @@
                 <tr>
                     <!-- Uses fmt_whole to enforce 0 decimal points -->
                     <td>{{ fmt_whole(reprod.target) }}</td>
-                    <td>{{ fmt(reprod.series1) }}</td>
-                    <td>{{ fmt(reprod.series2) }}</td>
-                    <td>{{ fmt(reprod.series3) }}</td>
-                    <td>{{ fmt(reprod.series4) }}</td>
-                    <td>{{ fmt(reprod.error) }}</td>
+                    <td>{{ fmt_by_resolution(reprod.series1, reprod.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(reprod.series2, reprod.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(reprod.series3, reprod.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(reprod.series4, reprod.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(reprod.error, reprod.display_decimals) }}</td>
                     <td>{{ fmt(reprod.error_pct) }}</td>
                 </tr>
                 {% endfor %}
@@ -513,11 +528,11 @@
                 <tr>
                     <!-- Uses fmt_whole to enforce 0 decimal points -->
                     <td>{{ fmt_whole(geo.target) }}</td>
-                    <td>{{ fmt(geo.pos0) }}</td>
-                    <td>{{ fmt(geo.pos90) }}</td>
-                    <td>{{ fmt(geo.pos180) }}</td>
-                    <td>{{ fmt(geo.pos270) }}</td>
-                    <td>{{ fmt(geo.error) }}</td>
+                    <td>{{ fmt_by_resolution(geo.pos0, geo.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(geo.pos90, geo.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(geo.pos180, geo.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(geo.pos270, geo.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(geo.error, geo.display_decimals) }}</td>
                     <td>{{ fmt(geo.error_pct) }}</td>
                 </tr>
                 {% endfor %}
@@ -591,11 +606,11 @@
                 <tr>
                     <!-- Uses fmt_whole to enforce 0 decimal points -->
                     <td>{{ fmt_whole(interface.target) }}</td>
-                    <td>{{ fmt(interface.series1) }}</td>
-                    <td>{{ fmt(interface.series2) }}</td>
-                    <td>{{ fmt(interface.series3) }}</td>
-                    <td>{{ fmt(interface.series4) }}</td>
-                    <td>{{ fmt(interface.error) }}</td>
+                    <td>{{ fmt_by_resolution(interface.series1, interface.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(interface.series2, interface.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(interface.series3, interface.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(interface.series4, interface.display_decimals) }}</td>
+                    <td>{{ fmt_by_resolution(interface.error, interface.display_decimals) }}</td>
                     <td>{{ fmt(interface.error_pct) }}</td>
                 </tr>
                 {% endfor %}
@@ -626,13 +641,13 @@
                     <!-- Uses fmt_whole to enforce 0 decimal points -->
                     <td rowspan="2">{{ fmt_whole(loading.torque) }}</td>
                     <td>Position 1 <br></br> ({{ loading.position1 }})</td>
-                    <td>{{ fmt(loading.mean1) }}</td>
-                    <td rowspan="2">{{ fmt(loading.error) }}</td>
+                    <td>{{ fmt_by_resolution(loading.mean1, loading.display_decimals) }}</td>
+                    <td rowspan="2">{{ fmt_by_resolution(loading.error, loading.display_decimals) }}</td>
                     <td rowspan="2">{{ fmt(loading.error_pct) }}</td>
                 </tr>
                 <tr>
                     <td>Position 2 <br></br> ({{ loading.position2 }})</td>
-                    <td>{{ fmt(loading.mean2) }}</td>
+                    <td>{{ fmt_by_resolution(loading.mean2, loading.display_decimals) }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -673,7 +688,7 @@
                 <tr>
                     <!-- Uses fmt_whole to enforce 0 decimal points -->
                     <td>{{ fmt_whole(uncertainty.calibration) }}</td>
-                    <td>{{ fmt(uncertainty.average) }}</td>
+                    <td>{{ fmt_by_resolution(uncertainty.average, uncertainty.display_decimals) }}</td>
                     {# Explicit database-backed mean error, with the legacy key as compatibility fallback. #}
                     <td>{{ fmt(uncertainty.mean_measurement_error | default(uncertainty.error_pct)) }}</td>
                     <td>{{ fmt(uncertainty.uncertainty_w) }}</td>

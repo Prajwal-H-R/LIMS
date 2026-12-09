@@ -1,4 +1,5 @@
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from typing import Optional, Dict, Any, List, Set, Tuple
 import secrets
 import logging  # Added for debugging
@@ -9,6 +10,7 @@ from fastapi import HTTPException
 from sqlalchemy import func
 
 from backend.models.certificate.certificate import HTWCertificate
+from backend import models as backend_models
 from backend.services.certificate.certificate_assets_helper import get_certificate_asset_urls
 from backend.models.htw.htw_job import HTWJob
 from backend.models.htw.htw_job_standard_snapshot import HTWJobStandardSnapshot
@@ -347,12 +349,13 @@ def _map_repeatability(
             bre_value: Any = ""
             bre_pct: Any = ""
         else:
-            bre_value = round(bre_db, 2)
+            bre_value = bre_db
             bre_pct = round(abs(bre_db / mean * 100), 2) if mean else 0.0
 
         out.append({
             "pressure": round(float(r.get("set_pressure", 0) or 0), 2),
             "target": round(float(r.get("set_torque", 0) or 0), 0),
+            "precision_target": _safe_float(r.get("set_torque")),
             "readings": readings_float,
             "relative_measurement_errors": relative_errors,
             "repeatability": bre_value,
@@ -373,11 +376,12 @@ def _map_reproducibility(data: Dict) -> List[Dict]:
     sm = {s.get("sequence_no"): float(s.get("mean_xr", 0) or 0) for s in seqs}
     return [{
         "target": round(target, 0),
-        "series1": round(sm.get(1, 0), 2),
-        "series2": round(sm.get(2, 0), 2),
-        "series3": round(sm.get(3, 0), 2),
-        "series4": round(sm.get(4, 0), 2),
-        "error": round(err, 2),
+        "precision_target": target,
+        "series1": sm.get(1, 0),
+        "series2": sm.get(2, 0),
+        "series3": sm.get(3, 0),
+        "series4": sm.get(4, 0),
+        "error": err,
         "error_pct": round(pct, 2),
     }]
  
@@ -391,11 +395,12 @@ def _map_output_drive(data: Dict) -> List[Dict]:
     pos_map = {p.get("position_deg"): float(p.get("mean_value", 0) or 0) for p in data.get("positions", [])}
     return [{
         "target": round(target, 0),
-        "pos0": round(pos_map.get(0, 0), 2),
-        "pos90": round(pos_map.get(90, 0), 2),
-        "pos180": round(pos_map.get(180, 0), 2),
-        "pos270": round(pos_map.get(270, 0), 2),
-        "error": round(err, 2),
+        "precision_target": target,
+        "pos0": pos_map.get(0, 0),
+        "pos90": pos_map.get(90, 0),
+        "pos180": pos_map.get(180, 0),
+        "pos270": pos_map.get(270, 0),
+        "error": err,
         "error_pct": round(pct, 2),
     }]
  
@@ -409,11 +414,12 @@ def _map_drive_interface(data: Dict) -> List[Dict]:
     pos_map = {p.get("position_deg"): float(p.get("mean_value", 0) or 0) for p in data.get("positions", [])}
     return [{
         "target": round(target, 0),
-        "series1": round(pos_map.get(0, 0), 2),
-        "series2": round(pos_map.get(90, 0), 2),
-        "series3": round(pos_map.get(180, 0), 2),
-        "series4": round(pos_map.get(270, 0), 2),
-        "error": round(err, 2),
+        "precision_target": target,
+        "series1": pos_map.get(0, 0),
+        "series2": pos_map.get(90, 0),
+        "series3": pos_map.get(180, 0),
+        "series4": pos_map.get(270, 0),
+        "error": err,
         "error_pct": round(pct, 2),
     }]
  
@@ -429,11 +435,12 @@ def _map_loading_point(data: Dict) -> List[Dict]:
     pct = (err / target * 100) if target else 0
     return [{
         "torque": round(target, 0),
+        "precision_target": target,
         "position1": "-10mm",
-        "mean1": round(pos_map.get(-10, 0), 2),
+        "mean1": pos_map.get(-10, 0),
         "position2": "+10mm",
-        "mean2": round(pos_map.get(10, 0), 2),
-        "error": round(err, 2),
+        "mean2": pos_map.get(10, 0),
+        "error": err,
         "error_pct": round(pct, 2),
     }]
  
@@ -493,7 +500,8 @@ def _map_uncertainty_budget(
 
         out.append({
             "calibration": round(calibration_val, 0),
-            "average": round(float(average_val or 0), 2),
+            "precision_target": calibration_val,
+            "average": float(average_val or 0),
             "error_pct": error_pct_value,
             "uncertainty_w": uncertainty_w,
             # Keep this key for the updated HTML template while retaining compatibility
@@ -509,6 +517,88 @@ def _map_uncertainty_budget(
     return out
  
  
+def _resolution_decimal_places(resolution: Any) -> Optional[int]:
+    """Return the number of decimal places implied by a master-standard resolution."""
+    if resolution is None or resolution == "":
+        return None
+    try:
+        value = Decimal(str(resolution))
+    except (InvalidOperation, TypeError, ValueError):
+        return None
+    if not value.is_finite() or value <= 0:
+        return None
+    return max(0, -value.normalize().as_tuple().exponent)
+
+
+def _attach_master_standard_precision(db: Session, template_data: Dict[str, Any]) -> None:
+    """Attach precision from the master standard linked to the matching nomenclature range.
+
+    The nomenclature-range table is the source of truth for assigning torque values
+    to master standards. Ambiguous overlapping range rows with different resolutions
+    are not silently prioritized; they are logged and retain the existing two-decimal
+    formatting until the range configuration is unambiguous.
+    """
+    nomenclature_ranges = (
+        db.query(backend_models.HTWNomenclatureRange)
+        .filter(backend_models.HTWNomenclatureRange.is_active == True)
+        .all()
+    )
+
+    ranges = []
+    for nomenclature_range in nomenclature_ranges:
+        standard = getattr(nomenclature_range, "master_standard", None)
+        if standard is None or not getattr(standard, "is_active", False):
+            continue
+
+        minimum = _safe_float(getattr(nomenclature_range, "range_min", None))
+        maximum = _safe_float(getattr(nomenclature_range, "range_max", None))
+        places = _resolution_decimal_places(getattr(standard, "resolution", None))
+        if minimum is None or maximum is None or places is None or minimum > maximum:
+            continue
+        ranges.append((minimum, maximum, places, getattr(standard, "nomenclature", "")))
+
+    def precision_for(target: Any) -> int:
+        target_value = _safe_float(target)
+        if target_value is None:
+            return 2
+
+        matches = [
+            (places, nomenclature)
+            for minimum, maximum, places, nomenclature in ranges
+            if minimum <= target_value <= maximum
+        ]
+        if not matches:
+            return 2
+
+        matching_precisions = {places for places, _ in matches}
+        if len(matching_precisions) == 1:
+            return matching_precisions.pop()
+
+        logger.warning(
+            "Multiple active nomenclature ranges with different master-standard "
+            "resolutions match torque %s; leaving certificate formatting at 2 decimals. "
+            "Matched standards: %s",
+            target_value,
+            [nomenclature for _, nomenclature in matches],
+        )
+        return 2
+
+    row_specs = (
+        ("repeatability_data", "target"),
+        ("reproducability_data", "target"),
+        ("geometric_data", "target"),
+        ("interface_data", "target"),
+        ("loading_data", "torque"),
+        ("uncertainty_data", "calibration"),
+    )
+    for collection_name, target_key in row_specs:
+        for row in template_data.get(collection_name, []):
+            precision_target = row.get("precision_target")
+            if precision_target is None:
+                precision_target = row.get(target_key)
+            row["display_decimals"] = precision_for(precision_target)
+
+
 def build_template_data(
     db: Session,
     job_id: int,
@@ -1106,6 +1196,10 @@ def build_template_data(
         rep_lookup,
         deviation_percent_lookup,
     )
+
+    # Calibration result cells in Nm use the resolution of the active master
+    # standard whose configured torque range covers that row's torque value.
+    _attach_master_standard_precision(db, template_data)
 
     # ------------------------------------------------------------------
     # SAVED ISO 6789 CONFORMITY VALUES
